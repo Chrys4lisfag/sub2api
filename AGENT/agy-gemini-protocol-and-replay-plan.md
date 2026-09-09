@@ -820,6 +820,39 @@ Commit `89e94c872` "fix: recover from rejected Claude thinking signatures".
   failover behavior is unchanged for every other error.
 - 12 unit tests in `antigravity_native_claude_signature_test.go`.
 
+### Advisory-driven follow-ups, same day
+
+Three checks were run against the shipped fix rather than assumed:
+
+1. **Does thinking really die after turn 1?** `request_transformer.go:107` sets
+   `allowDummyThought=false` for Claude, so an unsigned historical thinking
+   block sets `strippedThinking` and `:126-131` clears `Thinking`. On the NATIVE
+   path this is compensated by `applyClaudeThinkingDefaults`. Measured with a
+   3-cycle tool loop that stripped the signature from EVERY historical thinking
+   block before replay: thinking blocks came back on cycles 0, 1 and 2. So no
+   `allowDummyThought` change is warranted here, and the Gemini sentinel must
+   NOT be reused for Claude — a foreign signature value is exactly what upstream
+   rejects.
+
+2. **Real bug found in the new code.** When `claudeSignatureRejected` matched but
+   `demoteGeminiThoughtPartsToText` found nothing to demote, control fell through
+   to a second `io.ReadAll(resp.Body)` on an already-exhausted body: `raw` came
+   back empty, `claudeRequestIsPermanentlyInvalid("")` returned false, and a
+   precise upstream 400 degraded into a blind failover across the account group.
+   Fixed in `a6b3a38e1`: the consumed body is now carried into
+   `handleClaudeUpstreamStatus` on every non-retry branch.
+
+3. **Legacy rectifier overlap.** `antigravity_gateway_claude.go:142` already has a
+   strip-and-retry gated on `IsSignatureRectifierEnabled`, which fails OPEN
+   (`setting_features.go:662-667`) and has no row in the production settings
+   table, so it is active on the legacy path. The native path had no equivalent
+   until now; the two are independent and do not double-retry.
+
+Post-fix production checks: corrupted signature -> 200 with
+`X-Sub2api-Thinking: demoted_signature_rejected`; sub-floor thinking budget ->
+400 carrying the exact message ("thinking.budget_tokens must be greater than or
+equal to 1024 …"), proving the consumed-body regression is gone; plain chat 200.
+
 ### Production verification (deployed `89e94c872`)
 
 | Check | Result |
