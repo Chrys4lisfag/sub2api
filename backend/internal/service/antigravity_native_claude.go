@@ -253,36 +253,39 @@ func (s *AntigravityNativeGatewayService) Forward(
 	// while the same request with thinking demoted to text returns 200.
 	if resp.StatusCode == http.StatusBadRequest {
 		raw, _ := io.ReadAll(resp.Body)
+		retryBody, demoted := []byte(nil), 0
 		if claudeSignatureRejected(raw) {
-			logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
-			retryBody, demoted := demoteGeminiThoughtPartsToText(innerBody)
-			if demoted > 0 {
-				slog.WarnContext(ctx, "native claude: upstream rejected thinking signature, retrying without signed thinking",
-					slog.Int64("account_id", account.ID),
-					slog.String("model", originalModel),
-					slog.Int("thought_parts_demoted", demoted))
-				retryEnvelope, wrapErr := wrapNativeV1Internal(cli.ProjectID(), mappedModel, retryBody)
-				if wrapErr != nil {
-					return nil, fmt.Errorf("native claude: envelope: %w", wrapErr)
-				}
-				retryResp, retryErr := cli.RawRequest(ctx, "/v1internal:streamGenerateContent?alt=sse", retryEnvelope)
-				if retryErr != nil {
-					uErr := classifyNativeUpstreamErr(retryErr, "upstream")
-					if uErr.StatusCode == http.StatusUnauthorized {
-						s.pauseAccountForReauth(ctx, account, retryErr.Error(), uErr.ResponseBody)
-					}
-					return nil, uErr
-				}
-				_ = resp.Body.Close()
-				resp = retryResp
-				defer func() { _ = retryResp.Body.Close() }()
-				c.Header("X-Sub2api-Thinking", "demoted_signature_rejected")
-			}
-		} else {
-			// Not a signature problem: fall through with the body we already
-			// consumed so the existing terminal/failover handling still sees it.
+			retryBody, demoted = demoteGeminiThoughtPartsToText(innerBody)
+		}
+		// Nothing to demote (or an unrelated 400): answer from the body we
+		// already consumed. Re-reading resp.Body here would yield zero bytes
+		// and turn a precise upstream message into a blind failover.
+		if demoted == 0 {
 			return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, mappedModel, claudeReq.Stream, resp, raw, envelope)
 		}
+
+		logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
+		slog.WarnContext(ctx, "native claude: upstream rejected thinking signature, retrying without signed thinking",
+			slog.Int64("account_id", account.ID),
+			slog.String("model", originalModel),
+			slog.Int("thought_parts_demoted", demoted))
+
+		retryEnvelope, wrapErr := wrapNativeV1Internal(cli.ProjectID(), mappedModel, retryBody)
+		if wrapErr != nil {
+			return nil, fmt.Errorf("native claude: envelope: %w", wrapErr)
+		}
+		retryResp, retryErr := cli.RawRequest(ctx, "/v1internal:streamGenerateContent?alt=sse", retryEnvelope)
+		if retryErr != nil {
+			uErr := classifyNativeUpstreamErr(retryErr, "upstream")
+			if uErr.StatusCode == http.StatusUnauthorized {
+				s.pauseAccountForReauth(ctx, account, retryErr.Error(), uErr.ResponseBody)
+			}
+			return nil, uErr
+		}
+		_ = resp.Body.Close()
+		resp = retryResp
+		defer func() { _ = retryResp.Body.Close() }()
+		c.Header("X-Sub2api-Thinking", "demoted_signature_rejected")
 	}
 
 	if resp.StatusCode != http.StatusOK {
