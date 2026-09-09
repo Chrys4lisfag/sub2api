@@ -32,6 +32,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -238,27 +239,55 @@ func (s *AntigravityNativeGatewayService) Forward(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// A rejected thinking signature is recoverable: the reasoning text is
+	// still valid context, only its provenance proof is not. Rather than
+	// killing the caller's turn with a 400 they cannot act on, demote every
+	// thinking part to plain text and retry once on the SAME account.
+	//
+	// This happens whenever replayed thinking blocks carry a signature this
+	// upstream will not accept: history produced by a different provider or
+	// proxy, a client that reconstructs blocks (omp replays unsigned thinking
+	// as `signature: ""` unless compat.replayUnsignedThinking is false), or a
+	// truncated/edited transcript. Verified live: a corrupted signature
+	// returns 400 `messages.1.content.0: Invalid \x60signature\x60 in \x60thinking\x60 block`,
+	// while the same request with thinking demoted to text returns 200.
+	if resp.StatusCode == http.StatusBadRequest {
+		raw, _ := io.ReadAll(resp.Body)
+		if claudeSignatureRejected(raw) {
+			logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
+			retryBody, demoted := demoteGeminiThoughtPartsToText(innerBody)
+			if demoted > 0 {
+				slog.WarnContext(ctx, "native claude: upstream rejected thinking signature, retrying without signed thinking",
+					slog.Int64("account_id", account.ID),
+					slog.String("model", originalModel),
+					slog.Int("thought_parts_demoted", demoted))
+				retryEnvelope, wrapErr := wrapNativeV1Internal(cli.ProjectID(), mappedModel, retryBody)
+				if wrapErr != nil {
+					return nil, fmt.Errorf("native claude: envelope: %w", wrapErr)
+				}
+				retryResp, retryErr := cli.RawRequest(ctx, "/v1internal:streamGenerateContent?alt=sse", retryEnvelope)
+				if retryErr != nil {
+					uErr := classifyNativeUpstreamErr(retryErr, "upstream")
+					if uErr.StatusCode == http.StatusUnauthorized {
+						s.pauseAccountForReauth(ctx, account, retryErr.Error(), uErr.ResponseBody)
+					}
+					return nil, uErr
+				}
+				_ = resp.Body.Close()
+				resp = retryResp
+				defer func() { _ = retryResp.Body.Close() }()
+				c.Header("X-Sub2api-Thinking", "demoted_signature_rejected")
+			}
+		} else {
+			// Not a signature problem: fall through with the body we already
+			// consumed so the existing terminal/failover handling still sees it.
+			return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, mappedModel, claudeReq.Stream, resp, raw, envelope)
+		}
+	}
+
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
-		logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
-
-		// A payload-level 400 (oversized prompt, invalid thinking budget, …)
-		// can never be fixed by another account: every account would repeat
-		// the same validation failure. Answer the caller directly with the
-		// provider's own message instead of entering the failover loop, which
-		// otherwise burns the whole group and reports a generic 502 — observed
-		// 2026-09-04: one oversized prompt caused 26 account switches and the
-		// precise "prompt is too long: … > 1000000 maximum" never reached the
-		// client.
-		if resp.StatusCode == http.StatusBadRequest && claudeRequestIsPermanentlyInvalid(raw) {
-			slog.WarnContext(ctx, "native claude: terminal invalid request, skipping failover",
-				slog.Int64("account_id", account.ID),
-				slog.String("model", originalModel),
-				slog.String("upstream_message", sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(raw)))))
-			return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error",
-				claudeUpstreamMessage(raw, http.StatusBadRequest))
-		}
-		return nil, s.claudeUpstreamFailure(ctx, account, mappedModel, resp, raw)
+		return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, mappedModel, claudeReq.Stream, resp, raw, envelope)
 	}
 
 	requestID := resp.Header.Get("x-request-id")
@@ -484,4 +513,135 @@ func claudeUpstreamMessage(raw []byte, status int) string {
 		return inner.String()
 	}
 	return msg
+}
+
+// handleClaudeUpstreamStatus answers a non-200 upstream status. Split out of
+// Forward so the signature-recovery path can hand back a body it already read
+// without double-consuming resp.Body.
+func (s *AntigravityNativeGatewayService) handleClaudeUpstreamStatus(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	mappedModel string,
+	stream bool,
+	resp *http.Response,
+	raw []byte,
+	envelope []byte,
+) (*ForwardResult, error) {
+	logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", stream, resp.StatusCode, resp.Header, raw, envelope)
+
+	// A payload-level 400 (oversized prompt, invalid thinking budget, …)
+	// can never be fixed by another account: every account would repeat
+	// the same validation failure. Answer the caller directly with the
+	// provider's own message instead of entering the failover loop, which
+	// otherwise burns the whole group and reports a generic 502 — observed
+	// 2026-09-04: one oversized prompt caused 26 account switches and the
+	// precise "prompt is too long: … > 1000000 maximum" never reached the
+	// client.
+	if resp.StatusCode == http.StatusBadRequest && claudeRequestIsPermanentlyInvalid(raw) {
+		slog.WarnContext(ctx, "native claude: terminal invalid request, skipping failover",
+			slog.Int64("account_id", account.ID),
+			slog.String("model", originalModel),
+			slog.String("upstream_message", sanitizeUpstreamErrorMessage(strings.TrimSpace(extractAntigravityErrorMessage(raw)))))
+		return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error",
+			claudeUpstreamMessage(raw, http.StatusBadRequest))
+	}
+	return nil, s.claudeUpstreamFailure(ctx, account, mappedModel, resp, raw)
+}
+
+// claudeSignatureRejected recognizes the upstream rejection of a replayed
+// thinking signature, e.g.
+// "messages.1.content.0: Invalid `signature` in `thinking` block".
+// Matched on the stable words only, so backtick/quote styling and the message
+// index cannot break detection.
+func claudeSignatureRejected(raw []byte) bool {
+	msg := strings.ToLower(extractAntigravityErrorMessage(raw))
+	if msg == "" {
+		msg = strings.ToLower(string(raw))
+	}
+	if !strings.Contains(msg, "signature") {
+		return false
+	}
+	if !strings.Contains(msg, "thinking") {
+		return false
+	}
+	return strings.Contains(msg, "invalid") || strings.Contains(msg, "does not match")
+}
+
+// demoteGeminiThoughtPartsToText rewrites every thought part into an ordinary
+// text part, dropping its signature, and reports how many it converted.
+//
+// The reasoning text stays in context (the model keeps its prior chain), only
+// the unverifiable provenance marker is removed. Parts that carry no text are
+// dropped outright: an empty text part is not a legal Gemini part.
+func demoteGeminiThoughtPartsToText(body []byte) ([]byte, int) {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return body, 0
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var data map[string]any
+	if err := decoder.Decode(&data); err != nil {
+		return body, 0
+	}
+	demoted := demoteThoughtPartsIn(data)
+	if demoted == 0 {
+		return body, 0
+	}
+	out, err := json.Marshal(data)
+	if err != nil {
+		return body, 0
+	}
+	return out, demoted
+}
+
+func demoteThoughtPartsIn(data map[string]any) int {
+	demoted := 0
+	if contents, ok := data["contents"].([]any); ok {
+		for _, item := range contents {
+			content, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			parts, ok := content["parts"].([]any)
+			if !ok {
+				continue
+			}
+			kept := make([]any, 0, len(parts))
+			for _, p := range parts {
+				part, ok := p.(map[string]any)
+				if !ok {
+					kept = append(kept, p)
+					continue
+				}
+				isThought, _ := part["thought"].(bool)
+				_, hasSignature := part["thoughtSignature"]
+				if !isThought && !hasSignature {
+					kept = append(kept, p)
+					continue
+				}
+				// A signed functionCall must keep its shape; only reasoning
+				// parts are demoted. Stripping the signature is enough there.
+				if _, isCall := part["functionCall"]; isCall {
+					delete(part, "thoughtSignature")
+					kept = append(kept, part)
+					demoted++
+					continue
+				}
+				text, _ := part["text"].(string)
+				if strings.TrimSpace(text) == "" {
+					demoted++
+					continue
+				}
+				kept = append(kept, map[string]any{"text": text})
+				demoted++
+			}
+			content["parts"] = kept
+		}
+	}
+	if request, ok := data["request"].(map[string]any); ok {
+		demoted += demoteThoughtPartsIn(request)
+	}
+	return demoted
 }
