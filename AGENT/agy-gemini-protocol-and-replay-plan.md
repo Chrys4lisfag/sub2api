@@ -750,6 +750,86 @@ Two different 400s share one upstream message:
 2. history is well formed but a function call is unsigned -> we now stamp the
    sentinel and the request succeeds.
 
+## Claude 4.6: rejected thinking signatures now self-heal, 2026-09-09
+
+Report: "opus 4.6 drops thinking after the first edit", then the session died with
+
+```text
+400 {"error":{"message":"messages.1.content.0: Invalid signature in thinking block",
+     "type":"invalid_request_error"},"type":"error"}
+```
+
+omp had first suggested setting `replayUnsignedThinking`.
+
+### Probe matrix (live, native Claude path)
+
+| Replayed assistant thinking block | Result |
+|---|---|
+| valid signature (non-streaming origin) | 200 |
+| valid signature (streamed origin, reassembled from `signature_delta`) | 200 |
+| `signature: ""` | 200 (we demote it to text before dispatch) |
+| signature key absent | 200 |
+| thinking block removed entirely | 200 |
+| signature valid but thinking text edited | 200 |
+| signature from a DIFFERENT model (sonnet -> opus) | 200 |
+| **corrupted signature** | **400 `Invalid \`signature\` in \`thinking\` block`** |
+
+So signatures are NOT account-bound (replays succeeded across accounts 28, 30,
+39, 41, 42, 46, 59, 68) and NOT model-bound. Only a genuinely unparseable
+signature fails — i.e. history produced by a different provider/proxy, or a
+client that rebuilds blocks.
+
+### Client-side contributor
+
+omp resolves `replayUnsignedThinking: !signingEndpoint && reasoning`
+(`packages/ai/src/compat/resolve.ts:861`). A hand-written `antigravity-native`
+provider is not a known signing endpoint, so it resolves TRUE and omp replays
+unsigned thinking as `signature: ""`. Ours IS effectively signing, hence omp's
+own hint to set `compat.replayUnsignedThinking: false` — that key IS writable
+in `models.yml` (`models-config-schema-bundle.ts:65`), unlike the
+skip-thought-signature flags.
+
+### Why thinking "disappears" after the first edit
+
+`request_transformer.go:462-482`: for Claude (`allowDummyThought=false`) a
+thinking block with an empty/dummy signature is downgraded to plain text and
+sets `strippedThinking`, which at `:126-131` clears `Thinking` for the WHOLE
+request. One unsigned historical block therefore silences reasoning for the
+rest of the turn. On the native path `applyClaudeThinkingDefaults` re-adds a
+budget afterwards, so live probes still returned thinking blocks — the visible
+"drop" is the legacy/effective-config combination plus model discretion, not a
+hard rule.
+
+### Shipped
+
+Commit `89e94c872` "fix: recover from rejected Claude thinking signatures".
+
+- `claudeSignatureRejected(raw)` matches on the stable words (`signature` +
+  `thinking` + `invalid`/`does not match`), so backtick styling and the message
+  index cannot break detection; unrelated 400s (prompt too long, budget) are
+  explicitly NOT matched.
+- `demoteGeminiThoughtPartsToText(body)` rewrites thought parts into plain text
+  (reasoning context preserved, provenance dropped), strips `thoughtSignature`
+  from signed `functionCall` parts without touching their shape, drops empty
+  thought parts instead of emitting an illegal empty text part, and handles the
+  nested `request.contents` envelope.
+- On a signature 400 the native Claude path retries ONCE on the same account
+  with the demoted body and sets `X-Sub2api-Thinking: demoted_signature_rejected`.
+- `handleClaudeUpstreamStatus` extracted so the recovery path can hand back an
+  already-read body without double-consuming `resp.Body`; terminal-400 and
+  failover behavior is unchanged for every other error.
+- 12 unit tests in `antigravity_native_claude_signature_test.go`.
+
+### Production verification (deployed `89e94c872`)
+
+| Check | Result |
+|---|---|
+| corrupted signature (previously 400) | **200**, header `demoted_signature_rejected` |
+| empty signature | 200 |
+| valid signature | 200 |
+| plain chat | 200 |
+| logs | `recovered=1` (`thought_parts_demoted: 1`), `panics=0` |
+
 ## AGY artifact and evidence source
 
 Hash-bound static-reversing artifact:
