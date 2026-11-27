@@ -162,6 +162,11 @@ var claudeModels = []modelDef{
 	{ID: "claude-opus-4-7", DisplayName: "Claude Opus 4.7", CreatedAt: "2026-04-17T00:00:00Z"},
 	{ID: "claude-opus-4-8", DisplayName: "Claude Opus 4.8", CreatedAt: "2026-05-29T00:00:00Z"},
 	{ID: "claude-sonnet-4-6", DisplayName: "Claude Sonnet 4.6", CreatedAt: "2026-02-17T00:00:00Z"},
+	// Claude 5.5 virtual picker aliases. Real agy.exe 1.5.18 exposes only
+	// the exact low/medium/high tier IDs; the caller's effort selects one
+	// before provider dispatch (see level_tier.go).
+	{ID: "claude-opus-5-5", DisplayName: "Claude Opus 5.5", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
+	{ID: "claude-sonnet-5-5", DisplayName: "Claude Sonnet 5.5", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
 }
 
 // Antigravity 支持的 Gemini 模型
@@ -207,6 +212,13 @@ var geminiModels = []modelDef{
 	// the exact low/medium/high tiers; thinkingLevel selects one of them
 	// before provider dispatch.
 	{ID: "gemini-3.8-flash", DisplayName: "Gemini 3.8 Flash", CreatedAt: "2026-09-02T00:00:00Z", IsReasoning: true},
+	// Gemini 4 virtual picker aliases. Real agy.exe 1.5.18 exposes only the
+	// exact tier IDs (low/medium/high, plus xhigh for Neon and Hydrogen);
+	// thinkingLevel selects one before provider dispatch (see level_tier.go).
+	{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
+	{ID: "gemini-4-carbon", DisplayName: "Gemini 4 Carbon", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
+	{ID: "gemini-4-argon", DisplayName: "Gemini 4 Argon", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
+	{ID: "gemini-4-hydrogen", DisplayName: "Gemini 4 Hydrogen", CreatedAt: "2026-11-28T00:00:00Z", IsReasoning: true},
 	{ID: "gemini-3-pro-preview", DisplayName: "Gemini 3 Pro Preview", CreatedAt: "2025-06-01T00:00:00Z", IsReasoning: true},
 	{ID: "gemini-3-pro-image", DisplayName: "Gemini 3 Pro Image", CreatedAt: "2025-06-01T00:00:00Z"},
 }

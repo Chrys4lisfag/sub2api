@@ -62,6 +62,9 @@ const antigravityModels = [
   'claude-opus-4-8',
   'claude-opus-4-5-thinking',
   'claude-sonnet-4-6',
+  // Claude 5.5 virtual aliases (agy 1.5.18); effort selects the exact AGY tier.
+  'claude-opus-5-5',
+  'claude-sonnet-5-5',
   'claude-sonnet-4-5',
   'claude-sonnet-4-5-thinking',
   // Gemini 2.5 系列
@@ -86,6 +89,11 @@ const antigravityModels = [
   'gemini-3.5-flash-high',
   'gemini-3.5-flash-medium',
   'gemini-3.5-flash-low',
+  // Gemini 4 virtual aliases (agy 1.5.18); thinking slider selects exact AGY tier.
+  'gemini-4-neon',
+  'gemini-4-carbon',
+  'gemini-4-argon',
+  'gemini-4-hydrogen',
   // Gemini 3.8 Flash virtual alias; thinking slider selects exact AGY tier.
   'gemini-3.8-flash',
   // Gemini 3.7 Flash virtual alias; thinking slider selects exact AGY tier.
@@ -354,6 +362,12 @@ const antigravityPresetMappings = [
   { label: '3.1-Pro-Low透传', from: 'gemini-3.1-pro-low', to: 'gemini-3.1-pro-low', color: 'bg-yellow-100 text-yellow-700 hover:bg-yellow-200 dark:bg-yellow-900/30 dark:text-yellow-400' },
   { label: '3.1-Pro-Preview→Pro-Agent', from: 'gemini-3.1-pro-preview', to: 'gemini-pro-agent', color: 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400' },
   // Gemini 通配符映射
+  { label: '4-Neon透传', from: 'gemini-4-neon', to: 'gemini-4-neon', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
+  { label: '4-Carbon透传', from: 'gemini-4-carbon', to: 'gemini-4-carbon', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
+  { label: '4-Argon透传', from: 'gemini-4-argon', to: 'gemini-4-argon', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
+  { label: '4-Hydrogen透传', from: 'gemini-4-hydrogen', to: 'gemini-4-hydrogen', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
+  { label: 'Opus 5.5透传', from: 'claude-opus-5-5', to: 'claude-opus-5-5', color: 'bg-pink-100 text-pink-700 hover:bg-pink-200 dark:bg-pink-900/30 dark:text-pink-400' },
+  { label: 'Sonnet 5.5透传', from: 'claude-sonnet-5-5', to: 'claude-sonnet-5-5', color: 'bg-pink-100 text-pink-700 hover:bg-pink-200 dark:bg-pink-900/30 dark:text-pink-400' },
   { label: '3.8-Flash透传', from: 'gemini-3.8-flash', to: 'gemini-3.8-flash', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
   { label: '3.7-Flash透传', from: 'gemini-3.7-flash', to: 'gemini-3.7-flash', color: 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400' },
   { label: 'Gemini 3→Flash', from: 'gemini-3*', to: 'gemini-3-flash', color: 'bg-yellow-100 text-yellow-700 hover:bg-yellow-200 dark:bg-yellow-900/30 dark:text-yellow-400' },

@@ -175,9 +175,10 @@ func runMainServer() {
 	// Note: we pin platform="windows_amd64" because that manifest serves a
 	// raw .exe (debug/buildinfo can read it directly). darwin/arm64 ships
 	// as .tar.gz — same Go build string inside, but extra extraction step
-	// we don't need for fingerprinting. The advertised UA tail stays
-	// darwin/arm64 (set by internal/headers.go) regardless of what platform
-	// we probe; this only controls which binary we open for buildinfo.
+	// we don't need for fingerprinting. The User-Agent advertises this same
+	// platform (os_type=windows; arch=amd64) together with the version and
+	// build changelist read from that binary, so the three always describe
+	// one real build. Superseded downloads are pruned from CacheDir.
 	fpRefresher := fingerprint.Install(bgCtx, fingerprint.Options{
 		Platform: "windows_amd64",
 		CacheDir: filepath.Join(os.TempDir(), "sub2api-agy-fingerprint"),

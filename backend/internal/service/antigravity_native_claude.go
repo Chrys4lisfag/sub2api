@@ -91,12 +91,23 @@ func (s *AntigravityNativeGatewayService) Forward(
 		(claudeReq.Thinking.Type == "enabled" || claudeReq.Thinking.Type == "adaptive")
 	mappedModel = applyThinkingModelSuffix(mappedModel, thinkingEnabled)
 
+	// Claude 5.5 is exposed upstream only as exact per-effort tier IDs
+	// (claude-opus-5-5-{low,medium,high}); the bare family name is a local
+	// virtual alias whose tier is chosen from the caller's effort signal.
+	viaLevelAlias := antigravity.IsLevelTierVirtualAlias(mappedModel)
+	if viaLevelAlias {
+		mappedModel = antigravity.ResolveLevelTierAlias(mappedModel, claudeEffortLevel(body, &claudeReq))
+	}
+
 	// Fail an unsatisfiable thinking budget locally, before any upstream call.
 	// The provider floors budget_tokens at 1024 (live-probed 2026-09-04) and a
 	// violation is permanent for this payload, so sending it upstream only
 	// burns one account after another and finally reports 502 — hiding the
 	// precise, actionable reason from the caller. Answer directly instead.
-	if thinkingEnabled && claudeReq.Thinking.BudgetTokens > 0 &&
+	//
+	// Claude 5.5 is exempt: budgets of 512, and budgets above max_tokens,
+	// both return 200 there (live-probed 2026-11-28).
+	if thinkingEnabled && !antigravity.IsLevelTierModel(mappedModel) && claudeReq.Thinking.BudgetTokens > 0 &&
 		claudeReq.Thinking.BudgetTokens < nativeClaudeMinThinkingBudget {
 		slog.WarnContext(ctx, "native claude: rejecting sub-floor thinking budget before dispatch",
 			slog.Int64("account_id", account.ID),
@@ -171,6 +182,11 @@ func (s *AntigravityNativeGatewayService) Forward(
 	innerBody, err := extractNativeInnerRequest(wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("native claude: extract inner request: %w", err)
+	}
+	if viaLevelAlias {
+		// The alias used the caller's budget only to pick a tier. Send that
+		// tier's own thinkingLevel, exactly as real agy does.
+		innerBody = antigravity.NormalizeLevelTierBody(innerBody, mappedModel)
 	}
 
 	// Schema normalization only. Tool INJECTION stays off for Claude
@@ -445,6 +461,35 @@ func claudeErrorBody(status int, raw []byte) []byte {
 		return []byte(`{"type":"error","error":{"type":"api_error","message":"upstream request failed"}}`)
 	}
 	return payload
+}
+
+// claudeEffortLevel derives the effort level used to pick a tier for a Claude
+// level-tier virtual alias. Anthropic clients express effort in two ways:
+//
+//   - output_config.effort ("low" | "medium" | "high" | "max"), which wins;
+//   - thinking.budget_tokens, bucketed against the budgets harnesses such as
+//     omp send per effort (1024 / 4096 → low, 8192 → medium, 16384+ → high).
+//
+// No signal — thinking absent, disabled, or adaptive without a budget — yields
+// "" so the alias resolves to the medium tier.
+func claudeEffortLevel(body []byte, req *antigravity.ClaudeRequest) string {
+	if effort := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String())); effort != "" {
+		return effort
+	}
+	if req == nil || req.Thinking == nil || req.Thinking.BudgetTokens <= 0 {
+		return ""
+	}
+	if req.Thinking.Type != "enabled" && req.Thinking.Type != "adaptive" {
+		return ""
+	}
+	switch budget := req.Thinking.BudgetTokens; {
+	case budget <= 4096:
+		return "low"
+	case budget <= 8192:
+		return "medium"
+	default:
+		return "high"
+	}
 }
 
 // claudeThinkingSuppressedInBody is the []byte form of claudeThinkingSuppressed

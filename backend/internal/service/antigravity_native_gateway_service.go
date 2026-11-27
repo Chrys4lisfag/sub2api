@@ -441,6 +441,10 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 		// the exact numeric tier shape observed from real AGY before any
 		// preprocessing or v1internal wrapping.
 		body = antigravity.NormalizeNumericBudgetTierBody(body, wireModel)
+	} else if antigravity.IsLevelTierVirtualAlias(originalModel) {
+		// Level-tier aliases (gemini-4-neon, …) resolve the same way, but
+		// their exact tiers carry thinkingLevel rather than a numeric budget.
+		body = antigravity.NormalizeLevelTierBody(body, wireModel)
 	}
 
 	// Run the tool-list preprocessing pipeline (schema normalize +
@@ -779,6 +783,11 @@ func wrapNativeV1Internal(projectID, model string, geminiBody []byte) ([]byte, e
 			gjson.GetBytes(out, "request.config.thinkingConfig").Exists() {
 			thinkingConfigPath = "request.config.thinkingConfig"
 		}
+		if antigravity.IsLevelTierModel(model) {
+			// Level-tier retry: replace every stale directive with the new
+			// tier's own thinkingLevel.
+			return antigravity.NormalizeLevelTierBody(out, model), nil
+		}
 		if isGemini37FlashTier(model) {
 			// A prebuilt model change is the semantic-retry path. Synchronize it
 			// to the exact real-AGY numeric tier shape and remove stale levels.
@@ -906,7 +915,11 @@ func applyAgyDefaultsToInnerRequest(inner map[string]any, wireModel string) {
 	// is real rather than redaction. Match the capture and leave it unset;
 	// the Gemini default stays as-is because it is already proven in
 	// production.
-	if _, present := inner["toolConfig"]; !present && !nativeIsClaudeModel(wireModel) {
+	//
+	// The level-tier families (Gemini 4, Claude 5.5) follow the same rule:
+	// all 23 hash-bound agy.exe 1.5.18 captures (2026-11-28) carried no
+	// toolConfig, and a live probe confirmed tool calls work without one.
+	if _, present := inner["toolConfig"]; !present && !nativeIsClaudeModel(wireModel) && !antigravity.IsLevelTierModel(wireModel) {
 		inner["toolConfig"] = map[string]any{
 			"functionCallingConfig": map[string]any{
 				"mode": "NONE",
@@ -939,6 +952,16 @@ func applyAgyDefaultsToInnerRequest(inner map[string]any, wireModel string) {
 	}
 	if _, present := tc["includeThoughts"]; !present {
 		tc["includeThoughts"] = true
+	}
+	if level, ok := antigravity.LevelTierThinkingLevel(wireModel); ok {
+		// Level-tier families take the tier's own thinkingLevel. An explicit
+		// caller level or budget is left alone: upstream accepts either on
+		// these models (live-probed 2026-11-28), and for Claude 5.5 there is
+		// no budget floor and no max_tokens > budget rule to protect.
+		if !hasGemini37ThinkingDirective(tc) {
+			tc["thinkingLevel"] = level
+		}
+		return
 	}
 	if nativeIsClaudeModel(wireModel) {
 		applyClaudeThinkingDefaults(gc, tc, wireModel)
@@ -1159,6 +1182,13 @@ func thinkingBudgetForModel(wire string) int {
 // Conservative default: 65535 for any non-flash wire model.
 func maxOutputTokensCapForModel(wire string) int {
 	w := strings.ToLower(strings.TrimSpace(wire))
+	// Level-tier families (Gemini 4, Claude 5.5): the value real agy.exe
+	// 1.5.18 sends, which is also what fetchAvailableModels reports. For
+	// Claude 5.5 it is a hard limit — 128001 returns 400 "max_tokens: 128001
+	// > 128000" (live-probed 2026-11-28).
+	if limit, ok := antigravity.LevelTierMaxOutputTokens(w); ok {
+		return limit
+	}
 	// Claude on Antigravity: real agy.exe 1.1.24 emits exactly 64000 for
 	// both claude-sonnet-4-6 and claude-opus-4-6-thinking (hash-bound
 	// captures, 2026-09-02). Treat that as the ceiling rather than the
@@ -1181,6 +1211,10 @@ const nativeClaudeMaxOutputTokens = 64000
 // caller supplied no maxOutputTokens. Gemini keeps the historical 16384
 // checkpoint-profile default; Claude uses the captured agy.exe value.
 func defaultNativeMaxOutputTokens(wireModel string) int {
+	// Level-tier families: real agy always sends the family maximum.
+	if limit, ok := antigravity.LevelTierMaxOutputTokens(wireModel); ok {
+		return limit
+	}
 	if nativeIsClaudeModel(wireModel) {
 		return nativeClaudeMaxOutputTokens
 	}

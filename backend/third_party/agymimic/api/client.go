@@ -26,11 +26,11 @@ import (
 
 // Client is an Antigravity API client bound to one OAuth credential.
 type Client struct {
-	tokens    *auth.Tokens
-	tokensMu  sync.RWMutex
-	endpoint  string         // primary endpoint; defaults to daily
-	httpc     *http.Client
-	version   string         // antigravity version string for UA
+	tokens   *auth.Tokens
+	tokensMu sync.RWMutex
+	endpoint string // primary endpoint; defaults to daily
+	httpc    *http.Client
+	version  string // antigravity version string for UA
 }
 
 // Option configures a Client.
@@ -50,7 +50,7 @@ func WithVersion(v string) Option { return func(c *Client) { c.version = v } }
 func New(tokens *auth.Tokens, opts ...Option) *Client {
 	c := &Client{
 		tokens:   tokens,
-		endpoint: I.EndpointDailySandbox,
+		endpoint: I.EndpointDaily,
 		httpc: &http.Client{
 			Transport: &http.Transport{
 				// Real agy.exe uses HTTP/1.1 with Transfer-Encoding: chunked
@@ -288,9 +288,9 @@ func (c *Client) RawRequest(ctx context.Context, path string, body []byte) (*htt
 	c.tokensMu.RLock()
 	I.SetAntigravityHeaders(req, c.tokens.AccessToken, c.version)
 	c.tokensMu.RUnlock()
-	if strings.Contains(path, "alt=sse") {
-		req.Header.Set("Accept", "text/event-stream")
-	}
+	// No Accept header: real agy.exe 1.5.18 sends none on
+	// streamGenerateContent — `alt=sse` alone selects the SSE framing
+	// (hash-bound capture, 2026-11-28).
 	return c.httpc.Do(req)
 }
 

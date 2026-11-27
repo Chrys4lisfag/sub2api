@@ -285,6 +285,9 @@ func LowerGeminiNativeThinkingForSemanticRetry(body []byte) ([]byte, bool) {
 	}
 	var nextLevel string
 	switch strings.ToUpper(strings.TrimSpace(levelValue.String())) {
+	case "XHIGH", "MAX":
+		// Level-tier aliases with an xhigh tier (Gemini 4 Neon/Hydrogen).
+		nextLevel = "HIGH"
 	case "HIGH":
 		nextLevel = "MEDIUM"
 	case "MEDIUM":

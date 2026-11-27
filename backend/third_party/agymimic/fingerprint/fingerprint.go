@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -59,6 +60,11 @@ type Snapshot struct {
 	// debug/buildinfo (e.g. "go1.27-20260427-RC04 cl/906595525 +5fb2392a6f
 	// X:boringcrypto,simd"). Goes into Unleash metrics platformVersion.
 	GoVersion string `json:"go_version"`
+
+	// BuildCL is the google3 changelist stamped into the binary (e.g.
+	// "1030252320"). Real agy advertises it as "cl=<n>" in its User-Agent.
+	// Empty when the binary carried no recognizable stamp.
+	BuildCL string `json:"build_cl,omitempty"`
 
 	// SHA512 of the downloaded binary, hex-lowercase. Cross-checked against
 	// manifest before extraction; recorded so callers can prove they used
@@ -246,10 +252,18 @@ func (r *Refresher) Refresh(ctx context.Context) (*Snapshot, error) {
 		}
 		return nil, fmt.Errorf("buildinfo: %w", err)
 	}
+	// The changelist is advisory: a build without a readable stamp still
+	// publishes its version (an outdated version is what upstream actually
+	// rejects), and the previously advertised changelist stays in place.
+	buildCL, clErr := extractBuildCL(binPath)
+	if clErr != nil || buildCL == "" {
+		r.opts.Logger("fingerprint: no build changelist found in %s build %s (err=%v); keeping previous cl", r.opts.Platform, m.Version, clErr)
+	}
 	snap := &Snapshot{
 		Platform:   r.opts.Platform,
 		Version:    m.Version,
 		GoVersion:  bi.GoVersion,
+		BuildCL:    buildCL,
 		SHA512:     sum,
 		FetchedAt:  time.Now().UTC(),
 		BinaryPath: binPath,
@@ -257,6 +271,8 @@ func (r *Refresher) Refresh(ctx context.Context) (*Snapshot, error) {
 	if r.opts.CacheDir == "" {
 		_ = os.Remove(binPath)
 		snap.BinaryPath = ""
+	} else {
+		r.pruneSupersededBinaries(binPath)
 	}
 	r.snap.Store(snap)
 	if r.opts.OnUpdate != nil {
@@ -338,6 +354,62 @@ func (r *Refresher) downloadBinary(ctx context.Context, m *Manifest) (string, st
 	return path, hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// buildCLPattern matches the google3 source-root stamp the Go linker embeds in
+// every agy build, e.g. "google_src/files/1030252320/depot/google3". The
+// number is the changelist real agy reports as "cl=<n>" in its User-Agent
+// (cross-checked against a captured 1.5.18 User-Agent on 2026-11-28).
+var buildCLPattern = regexp.MustCompile(`google_src/files/([0-9]{6,12})/depot/`)
+
+// extractBuildCL scans the binary for its build changelist without loading the
+// ~250 MB file into memory. Returns "" when no stamp is present.
+func extractBuildCL(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	const chunkSize = 4 << 20
+	const overlap = 64 // longer than any single stamp
+	buf := make([]byte, chunkSize+overlap)
+	carried := 0
+	for {
+		n, readErr := io.ReadFull(f, buf[carried:])
+		window := buf[:carried+n]
+		if m := buildCLPattern.FindSubmatch(window); m != nil {
+			return string(m[1]), nil
+		}
+		if readErr != nil {
+			if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+				return "", nil
+			}
+			return "", readErr
+		}
+		carried = copy(buf, window[len(window)-overlap:])
+	}
+}
+
+// pruneSupersededBinaries deletes cached downloads of this platform other than
+// the one just verified. Only the current build is ever read again, and each
+// one is ~250 MB: without pruning, the cache grew by one file per agy release
+// and filled the production root disk (37 files / 6.8 GB on 2026-10-30, 23
+// files / 4.9 GB again a month later).
+func (r *Refresher) pruneSupersededBinaries(keep string) {
+	pattern := filepath.Join(r.opts.CacheDir, fmt.Sprintf("agy-%s-*.bin", r.opts.Platform))
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		if path == keep {
+			continue
+		}
+		if err := os.Remove(path); err != nil {
+			r.opts.Logger("fingerprint: could not prune superseded binary %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
 func sha512File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -362,12 +434,15 @@ func sha512File(path string) (string, error) {
 func Install(ctx context.Context, opts Options) *Refresher {
 	prev := opts.OnUpdate
 	opts.OnUpdate = func(s *Snapshot) {
-		I.SetLiveFingerprint(s.Version, s.GoVersion)
+		I.SetLiveIdentity(s.Version, s.GoVersion, s.BuildCL)
 		if prev != nil {
 			prev(s)
 		}
 	}
 	r := New(opts)
+	// Advertise the platform whose binary is fingerprinted, so version,
+	// changelist and os_type/arch in the User-Agent describe one real build.
+	I.SetUAPlatform(r.opts.Platform)
 	// Wire the force-refresh hook so gateway code that detects upstream
 	// "no longer supported" errors can trigger an out-of-cycle manifest
 	// pull without coupling to the refresher type directly. Logs every
@@ -399,7 +474,7 @@ func Install(ctx context.Context, opts Options) *Refresher {
 	// default and let the background loop retry every Interval.
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	if s, err := r.Refresh(initCtx); err == nil {
-		opts.Logger("fingerprint: startup refresh ok version=%s go=%s sha512=%s...", s.Version, s.GoVersion, firstN(s.SHA512, 12))
+		opts.Logger("fingerprint: startup refresh ok version=%s cl=%s go=%s sha512=%s...", s.Version, s.BuildCL, s.GoVersion, firstN(s.SHA512, 12))
 	} else {
 		opts.Logger("fingerprint: startup refresh FAILED (using fallback %s): %v", I.DefaultAntigravityVersion, err)
 	}

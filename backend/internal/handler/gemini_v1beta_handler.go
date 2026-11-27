@@ -622,6 +622,9 @@ func prepareGeminiFailoverRetry(body []byte, modelName string, failoverErr *serv
 	if loweredModel, ok := antigravity.LowerGemini37TierOnce(modelName); ok {
 		return antigravity.ApplyGemini37RetryThinkingBudget(body, loweredModel), loweredModel, true
 	}
+	if loweredModel, ok := antigravity.LowerLevelTierOnce(modelName); ok {
+		return antigravity.NormalizeLevelTierBody(body, loweredModel), loweredModel, true
+	}
 	loweredBody, changed := service.LowerGeminiNativeThinkingForSemanticRetry(body)
 	if !changed {
 		return body, modelName, false

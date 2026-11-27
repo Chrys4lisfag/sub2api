@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -606,6 +607,8 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 				"gemini-3.8-flash-medium",
 				"gemini-3.8-flash-low",
 			})
+			// Gemini 4 and Claude 5.5 aliases and exact tiers.
+			ensureAntigravityDefaultPassthroughs(result, antigravity.LevelTierPublicModelIDs())
 			applyAntigravityGemini31ProAliases(result)
 		}
 		return result

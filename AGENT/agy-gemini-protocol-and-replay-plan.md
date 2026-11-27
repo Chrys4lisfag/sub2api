@@ -863,6 +863,154 @@ equal to 1024 …"), proving the consumed-body regression is gone; plain chat 20
 | plain chat | 200 |
 | logs | `recovered=1` (`thought_parts_demoted: 1`), `panics=0` |
 
+## agy 1.5.18 refresh: Gemini 4, Claude 5.5, new User-Agent, 2026-11-28
+
+### Binary identity
+
+`C:\Users\koval\AppData\Local\agy\bin\agy.exe`, version `1.5.18`, 245,461,240 bytes,
+SHA-256 `a3c1da45993afff85849d15c0c0bdfef1eed8d048489f9c03f046ec3f8d3221d`.
+Go toolchain `go1.28-20261102-RC01 cl/1012564305`. Build changelist `1030252320`
+(stamp `google_src/files/1030252320/depot/google3` in the binary). Hash rechecked
+after every capture family; it did not change.
+
+### Capture method
+
+`AGENT/scripts/run_mitm_agy_capture.py --expected-sha256 <hash> --model <id>` once per
+model (driver `batch_capture_1518.py`), sanitized structural capture. 27 of 27 IDs
+from `agy models` captured; three first attempts failed on mitmdump startup
+(`TimeoutError`, zero rows — control evidence, not payload evidence) and succeeded on
+retry. A disposable addon (`mitm_agy_headers_limits_1518.py`) recorded non-secret
+header VALUES, the endpoint inventory, the un-redacted `generationConfig`, and
+allowlisted numeric/enum fields of `fetchAvailableModels`. Artifacts live in the AGY
+workspace `AGENT/logs/cap-1518/`, outside this repository.
+
+### Transport and headers (changed)
+
+Host is now `daily-cloudcode-pa.googleapis.com` (not `.sandbox`) for every
+`v1internal:*` call. Header set on all of them, exactly:
+
+```text
+User-Agent: antigravity/cli/1.5.18 (aidev_client; os_type=windows; arch=amd64; cl=1030252320; auth_method=consumer)
+Authorization, Content-Type: application/json, Accept-Encoding: gzip, Content-Length, Host
+```
+
+No `X-Goog-Api-Client`, `Client-Metadata` or `Accept`. The UA template in the binary
+is `%s/%s (%s)` with `aidev_client`, `os_type=%s`, `auth_method=%s`. Builds up to at
+least 1.1.26 sent `antigravity/cli/<v> <os>/<arch>`.
+
+Endpoint inventory of one `-p` run: `loadCodeAssist`, `fetchAdminControls`,
+`fetchAvailableModels`, `retrieveUserQuotaSummary`, `fetchUserInfo`, `listExperiments`,
+`writeTrajectoryAcls`, `streamGenerateContent`, `recordTrajectoryAnalytics`,
+`aicode.googleapis.com/v1alpha:fetchConfig`, `play.googleapis.com/log`, OAuth userinfo.
+**No checkpoint generate request is emitted any more** — each run produced exactly one
+`requestType: agent` pair (1.1.x produced a checkpoint pair as well).
+
+### Request envelope (agent)
+
+Outer keys `model, project, request, requestId, requestType, userAgent`; inner keys
+`contents, generationConfig, labels, sessionId, systemInstruction, tools`; label keys
+`cascade_id, last_step_index, model_enum, request_id, root_cascade_id, trajectory_id,
+trajectory_source, used_claude, used_claude_conservative, used_non_gemini_model`.
+`generationConfig` holds only `maxOutputTokens` and `thinkingConfig` — no temperature,
+topP, topK, candidateCount or stopSequences. **No `toolConfig` on any family**, with 18
+tool declarations present.
+
+| Wire ID | thinkingConfig | maxOutputTokens | model_enum |
+|---|---|---:|---|
+| gemini-4-neon-{low,medium,high} | thinkingLevel LOW/MEDIUM/HIGH | 262144 | M534/M533/M532 |
+| gemini-4-neon-xhigh | thinkingLevel **100** (number) | 262144 | M535 |
+| gemini-4-hydrogen-{low,medium,high} | LOW/MEDIUM/HIGH | 262144 | M527/M526/M525 |
+| gemini-4-hydrogen-xhigh | 100 | 262144 | M528 |
+| gemini-4-carbon-{low,medium,high} | LOW/MEDIUM/HIGH | 262144 | M438/M437/M427 |
+| gemini-4-argon-{low,medium,high} | LOW/MEDIUM/HIGH | 65536 | M419/M418/M417 |
+| gemini-3.8-flash-{low,medium,high} | **now** LOW/MEDIUM/HIGH | 65536 | M320/M319/M318 |
+| claude-opus-5-5-{low,medium,high} | LOW/MEDIUM/HIGH | 128000 | M400/M401/M402 |
+| claude-sonnet-5-5-{low,medium,high} | LOW/MEDIUM/HIGH | 128000 | M403/M404/M405 |
+| gpt-oss-120b-medium | thinkingBudget 8192 | 32768 | MODEL_OPENAI_GPT_OSS_120B_MEDIUM |
+
+All carry `includeThoughts: true`. `gemini-pro-orchestrator`, `-neon` and `-argon` were
+all sent as wire `gemini-4-neon-high` / M532 by the CLI in `-p` mode, although the
+catalog lists distinct enums for them (M667/M537/M681) and a direct request with those
+IDs returns 200. They are NOT onboarded: no real-wire evidence that the client sends them.
+
+`fetchAvailableModels` agrees with every number above and adds `maxTokens` (context):
+1,048,576 for Gemini, 1,000,000 for Claude 5.5, 131,072 for GPT-OSS. It no longer lists
+Claude 4.6, Gemini 3.5/3.6/3.7 or 3.1 Pro.
+
+### Live contract probes (direct, one account, gateway checkpoint profile)
+
+| Probe | Result |
+|---|---|
+| Gemini 4: level upper/lower case, budget -1, no thinkingConfig, mismatched level | all 200 |
+| xhigh: 100, "XHIGH", "HIGH" | all 200 |
+| bare `gemini-4-neon`, `claude-opus-5-5` | **404** — suffixless IDs do not exist |
+| Claude 5.5: thinkingLevel, budget 1024, 16384, 512, budget 2000 with max 1024, no thinking | all 200 — no budget floor, no max>budget rule |
+| Claude 5.5 maxOutputTokens 128001 | 400 `max_tokens: 128001 > 128000` |
+| Gemini 4 maxOutputTokens above the captured value | 200 (not enforced) |
+| tool call with `mode: NONE` and with no toolConfig (Gemini 4, Claude 5.5) | functionCall returned in both |
+| `requestType` checkpoint vs agent | both 200 |
+| UA `antigravity/cli/1.1.26 …` requesting Gemini 4 | **404** — availability is gated on advertised version |
+| UA 1.4.11 old format | 200 |
+| `.sandbox` host vs non-sandbox daily | identical results |
+| `cloudcode-pa.googleapis.com` (prod) | 429 for everything |
+
+### Retirement is rolling per account — do not hard-block old IDs
+
+| Wire ID | This dev account | Production pool |
+|---|---|---|
+| gemini-3.6-flash-*, gemini-3.7-flash-*, gemini-3.1-pro-low, gemini-pro-agent | 404 | 404 after cycling every account (49 s) |
+| gemini-3.5-flash-low / -extra-low, gemini-3-flash-agent | 200 with the TEXT "Gemini 3.5 Flash is no longer available. Please switch to Gemini 3.7 Flash…" | same notice |
+| claude-sonnet-4-6, claude-opus-4-6-thinking | 200 with a "… is no longer available" notice | **real answers** (account 42) |
+
+The notice arrives as ordinary model text with HTTP 200 and no finishReason, independent
+of User-Agent and host. Because Claude 4.6 still works on pool accounts, old IDs are NOT
+rejected locally. Open follow-up: classify the notice as an account-level failure so the
+request fails over instead of returning the notice as an answer.
+
+### What changed in sub2api
+
+- `third_party/agymimic`: captured UA format; `cl` extracted from each fingerprinted
+  binary (`extractBuildCL`, verified against the real 1.5.18 file) and published
+  atomically with the version (`SetLiveIdentity`); `os_type/arch` follow the fingerprinted
+  platform; default endpoint `EndpointDaily`; `Accept` no longer sent on `RawRequest`;
+  default version 1.5.18. Production had already auto-advertised 1.5.18 but in the old
+  format.
+- Fingerprint cache now prunes superseded binaries. It had regrown to 23 files / 4.9 GB
+  (root disk 95%) a month after the manual cleanup.
+- `pkg/antigravity/level_tier.go`: one generalized implementation for the six level-tier
+  families — exact tiers, virtual aliases, captured level and output limit, alias
+  resolution, one-step lowering, body normalization.
+- Native gateway: tier level and family `maxOutputTokens` as defaults, no `toolConfig`,
+  explicit caller level/budget/toolConfig preserved, prebuilt-envelope retry path, and
+  semantic-empty lowering for exact tiers (`LowerLevelTierOnce`) and xhigh aliases.
+- Claude route: `claude-{opus,sonnet}-5-5` aliases pick a tier from `output_config.effort`
+  or `thinking.budget_tokens` (≤4096 low, ≤8192 medium, else high; none → medium) and
+  send that tier's level; exact tiers keep an explicit budget; the 4.6-only budget-floor
+  rejection and thinking suppression do not apply.
+- Catalog: 26 IDs in `DefaultAntigravityModelMapping` and the runtime passthrough list,
+  migration `180_add_gemini4_claude55_models.sql`, six aliases in the model listing and
+  admin frontend.
+
+### Deliberately unchanged
+
+- Gateway profile stays `requestType: checkpoint` with `checkpoint/<uuid>` request IDs and
+  no `labels`. It is still accepted; moving to the agent profile needs label synthesis
+  (`model_enum`, cascade/trajectory IDs) and is a separate change.
+- Gemini 3.8 Flash keeps its proven numeric budgets (1000 / 4000 / -1) and `mode: NONE`
+  although 1.5.18 now sends thinkingLevel; both shapes return 200, and the semantic-empty
+  retry ladder is built on the numeric shape.
+- Legacy `antigravity` platform client (`pkg/antigravity/client.go`) — different surface,
+  not captured here.
+
+### Validation
+
+Unit: `go test ./internal/service ./internal/pkg/antigravity ./internal/handler
+./internal/domain ./migrations ./cmd/...` and the agymimic `./internal ./fingerprint`
+packages pass; frontend `useModelWhitelist` + `AccountTestModal` specs (25) and
+`pnpm typecheck` pass. Gated live test `TestLiveLevelTierFamilies` (real resolver +
+envelope builder → real provider): 8/8 status 200 with non-empty text;
+`TestLiveGemini38VirtualAliasSlider` still 4/4.
+
 ## AGY artifact and evidence source
 
 Hash-bound static-reversing artifact:

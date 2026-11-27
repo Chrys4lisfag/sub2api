@@ -29,15 +29,21 @@ var OAuthScopes = []string{
 
 // Google OAuth/identity endpoints.
 const (
-	GoogleAuthEndpoint    = "https://accounts.google.com/o/oauth2/v2/auth"
-	GoogleTokenEndpoint   = "https://oauth2.googleapis.com/token"
-	GoogleUserInfoV1      = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json"
-	GoogleUserInfoV2      = "https://www.googleapis.com/oauth2/v2/userinfo"
+	GoogleAuthEndpoint  = "https://accounts.google.com/o/oauth2/v2/auth"
+	GoogleTokenEndpoint = "https://oauth2.googleapis.com/token"
+	GoogleUserInfoV1    = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json"
+	GoogleUserInfoV2    = "https://www.googleapis.com/oauth2/v2/userinfo"
 )
 
 // Cloud Code (Antigravity) backend endpoints, in fallback order.
-// agy.exe defaults to Daily Sandbox; Prod is the legacy fallback.
+//
+// EndpointDaily is what real agy.exe 1.5.18 uses for every v1internal call
+// (loadCodeAssist, fetchAvailableModels, streamGenerateContent, …) — verified
+// by hash-bound MITM capture on 2026-11-28 (sha256 a3c1da45…3221d). Earlier
+// builds were observed on the .sandbox host, which still answers identically
+// and is kept as the first fallback.
 const (
+	EndpointDaily           = "https://daily-cloudcode-pa.googleapis.com"
 	EndpointDailySandbox    = "https://daily-cloudcode-pa.sandbox.googleapis.com"
 	EndpointAutopushSandbox = "https://autopush-cloudcode-pa.sandbox.googleapis.com"
 	EndpointProd            = "https://cloudcode-pa.googleapis.com"
@@ -45,6 +51,7 @@ const (
 
 // EndpointFallbacks is the order agy tries when one endpoint fails.
 var EndpointFallbacks = []string{
+	EndpointDaily,
 	EndpointDailySandbox,
 	EndpointAutopushSandbox,
 	EndpointProd,
@@ -60,15 +67,15 @@ var LoadEndpoints = []string{
 
 // API paths.
 const (
-	PathLoadCodeAssist     = "/v1internal:loadCodeAssist"
-	PathOnboardUser        = "/v1internal:onboardUser"
-	PathGenerateContent    = "/v1internal:generateContent"
-	PathStreamGenerate     = "/v1internal:streamGenerateContent?alt=sse"
-	PathCountTokens        = "/v1internal:countTokens"
-	PathListExperiments    = "/v1internal:listExperiments"
-	PathFetchUserInfo      = "/v1internal:fetchUserInfo"
+	PathLoadCodeAssist       = "/v1internal:loadCodeAssist"
+	PathOnboardUser          = "/v1internal:onboardUser"
+	PathGenerateContent      = "/v1internal:generateContent"
+	PathStreamGenerate       = "/v1internal:streamGenerateContent?alt=sse"
+	PathCountTokens          = "/v1internal:countTokens"
+	PathListExperiments      = "/v1internal:listExperiments"
+	PathFetchUserInfo        = "/v1internal:fetchUserInfo"
 	PathFetchAvailableModels = "/v1internal:fetchAvailableModels"
-	PathRecordTrajectory   = "/v1internal:recordTrajectoryAnalytics"
+	PathRecordTrajectory     = "/v1internal:recordTrajectoryAnalytics"
 )
 
 // Default version baked in for the first request after a cold start, when
@@ -80,7 +87,14 @@ const (
 // triggered a 1.21.9 ↔ 1.0.10 oscillation when paired with the
 // versionExpiry fallback bug — see internal/version.go for the full
 // post-mortem).
-const DefaultAntigravityVersion = "1.0.10"
+const DefaultAntigravityVersion = "1.5.18"
+
+// DefaultBuildCL is the google3 changelist stamped into the agy build named by
+// DefaultAntigravityVersion. Real agy advertises it in the User-Agent
+// ("cl=<n>"); fingerprint.Refresher replaces it with the value extracted from
+// each newly published binary. Captured from agy.exe 1.5.18
+// (sha256 a3c1da45…3221d) on 2026-11-28.
+const DefaultBuildCL = "1030252320"
 
 // FallbackProjectID — hardcoded last-resort project; only used if loadCodeAssist
 // AND onboardUser both fail to produce a cloudaicompanionProject for the user.

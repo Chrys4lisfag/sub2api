@@ -96,6 +96,11 @@ func AntigravityWireModel(modelName string) string {
 	// sends one, we let it pass through to surface the upstream error
 	// rather than silently rewriting to a different tier.
 	default:
+		// Level-tier virtual aliases (gemini-4-neon, claude-opus-5-5, …)
+		// do not exist upstream; body-less callers get the medium tier.
+		if IsLevelTierVirtualAlias(normalized) {
+			return ResolveLevelTierAlias(normalized, "")
+		}
 		return modelName
 	}
 }
@@ -218,6 +223,14 @@ func ResolveWireFromBody(publicName string, body []byte) string {
 			return AntigravityWireModel(publicName)
 		}
 	default:
+		// Level-tier virtual aliases: the caller's effort level selects one
+		// exact tier ID (see level_tier.go for the captured contract).
+		if IsLevelTierVirtualAlias(normalized) {
+			if len(body) == 0 || !gjson.ValidBytes(body) {
+				return ResolveLevelTierAlias(normalized, "")
+			}
+			return ResolveLevelTierAlias(normalized, extractThinkingLevel(body))
+		}
 		return AntigravityWireModel(publicName)
 	}
 }
@@ -478,6 +491,8 @@ func ApplyWireModelToBody(body []byte) []byte {
 	}
 	if IsNumericBudgetVirtualAlias(publicName) {
 		out = NormalizeNumericBudgetTierBody(out, wire)
+	} else if IsLevelTierVirtualAlias(publicName) {
+		out = NormalizeLevelTierBody(out, wire)
 	} else {
 		out = applyDefaultThinkingLevel(out, publicName)
 		out = applyDefaultThinkingBudget(out, publicName)

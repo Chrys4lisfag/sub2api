@@ -54,6 +54,18 @@ describe('useModelWhitelist', () => {
     expect(models).toContain('gemini-3.6-flash-low')
   })
 
+  it.each(['antigravity', 'antigravity_native'])('%s lists Gemini 4 and Claude 5.5 as slider aliases, not exact tiers', (platform) => {
+    const models = getModelsByPlatform(platform)
+    const presets = getPresetMappingsByPlatform(platform)
+
+    for (const alias of ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'claude-opus-5-5', 'claude-sonnet-5-5']) {
+      expect(models).toContain(alias)
+      expect(presets).toEqual(expect.arrayContaining([expect.objectContaining({ from: alias, to: alias })]))
+    }
+    // Exact tiers are resolved by the backend; offering them would bypass the slider.
+    expect(models.some((m) => /^(gemini-4-|claude-(opus|sonnet)-5-5-).*-(low|medium|high|xhigh)$/.test(m))).toBe(false)
+  })
+
   it('全局模型选项包含 Antigravity 独占模型且没有重复项', () => {
     const values = allModels.map((model) => model.value)
 

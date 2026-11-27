@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,8 +26,61 @@ var (
 	versionMu     sync.RWMutex
 	cachedVersion = DefaultAntigravityVersion
 	cachedGoVer   = DefaultGoVersion
+	cachedBuildCL = DefaultBuildCL
+	cachedUAOS    = "windows"
+	cachedUAArch  = "amd64"
 	versionExpiry time.Time
 )
+
+// LatestBuildCL returns the google3 changelist real agy advertises in its
+// User-Agent ("cl=<n>") for the currently advertised version.
+func LatestBuildCL() string {
+	versionMu.RLock()
+	defer versionMu.RUnlock()
+	if cachedBuildCL != "" {
+		return cachedBuildCL
+	}
+	return DefaultBuildCL
+}
+
+// UAPlatform returns the os_type / arch pair advertised in the User-Agent.
+// It follows the platform whose binary is fingerprinted, so the advertised
+// version, changelist and platform always describe one real build.
+func UAPlatform() (osType, arch string) {
+	versionMu.RLock()
+	defer versionMu.RUnlock()
+	return cachedUAOS, cachedUAArch
+}
+
+// SetUAPlatform records the fingerprinted platform key ("windows_amd64",
+// "linux_amd64", "darwin_arm64"). Malformed keys are ignored.
+func SetUAPlatform(platform string) {
+	osType, arch, ok := strings.Cut(strings.TrimSpace(platform), "_")
+	if !ok || osType == "" || arch == "" {
+		return
+	}
+	versionMu.Lock()
+	defer versionMu.Unlock()
+	cachedUAOS, cachedUAArch = osType, arch
+}
+
+// SetLiveIdentity atomically publishes the advertised version together with
+// the Go build string and build changelist extracted from that same binary.
+// Empty arguments leave the corresponding field unchanged.
+func SetLiveIdentity(version, goVersion, buildCL string) {
+	versionMu.Lock()
+	defer versionMu.Unlock()
+	if version != "" {
+		cachedVersion = version
+	}
+	if goVersion != "" {
+		cachedGoVer = goVersion
+	}
+	if buildCL != "" {
+		cachedBuildCL = buildCL
+	}
+	versionExpiry = time.Now().Add(24 * time.Hour)
+}
 
 // LatestAntigravityVersion returns the version string to advertise. If we've
 // fetched the live latest from the auto-updater within the last 24h, returns

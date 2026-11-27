@@ -50,3 +50,26 @@ func TestMigration179_AddsGemini38VirtualAliasWithoutOverridingCustomMapping(t *
 	require.Contains(t, sql, "jsonb_typeof(a.credentials->'model_mapping') = 'object'")
 	require.NotContains(t, sql, "gemini-3.8-flash-high")
 }
+
+func TestMigration180_AddsGemini4AndClaude55WithoutOverridingCustomMapping(t *testing.T) {
+	content, err := FS.ReadFile("180_add_gemini4_claude55_models.sql")
+	require.NoError(t, err)
+
+	sql := string(content)
+	// Virtual aliases and exact tiers, including the xhigh tiers that only
+	// Neon and Hydrogen have.
+	for _, id := range []string{
+		"gemini-4-neon", "gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh",
+		"gemini-4-carbon-high", "gemini-4-argon-low",
+		"claude-opus-5-5", "claude-opus-5-5-high", "claude-sonnet-5-5-low",
+	} {
+		require.Contains(t, sql, `"`+id+`": "`+id+`"`)
+	}
+	require.NotContains(t, sql, "gemini-4-carbon-xhigh")
+	require.NotContains(t, sql, "claude-opus-5-5-xhigh")
+	// Existing per-account mapping must win over the injected defaults.
+	require.Contains(t, sql, "defaults.mapping || (a.credentials->'model_mapping')")
+	require.Contains(t, sql, "a.deleted_at IS NULL")
+	require.Contains(t, sql, "jsonb_typeof(a.credentials->'model_mapping') = 'object'")
+	require.Contains(t, sql, "a.credentials->'model_mapping' <> '{}'::jsonb")
+}
