@@ -1011,6 +1011,59 @@ packages pass; frontend `useModelWhitelist` + `AccountTestModal` specs (25) and
 envelope builder → real provider): 8/8 status 200 with non-empty text;
 `TestLiveGemini38VirtualAliasSlider` still 4/4.
 
+### Deployment and production verification, 2026-11-28
+
+Commits `8b8cdc5ec` (agy 1.5.18 refresh) and `0a81174d7` (model-availability fix).
+Rollback image tag `ghcr.io/chrys4lisfag/sub2api:rollback-pre-agy1518` (revision
+`e58445698`). Deployed through Electerm; revision label matched each commit; healthy.
+Migration 180: all 20 eligible accounts carry the new mapping.
+
+Smoke, 20 requests per pass through the real gateway (aliases at every level, exact
+tiers, tool call, Claude 5.5 with budget / `output_config.effort` / streaming / small
+`max_tokens`, plus Gemini 3.8 and 3 Flash regressions): 20/20 HTTP 200 with the expected
+text or `functionCall`. Logged wire models matched the resolution rules, e.g.
+`gemini-4-neon` + xhigh → `gemini-4-neon-xhigh`, `claude-opus-5-5` + budget 16384 →
+`claude-opus-5-5-high`, `claude-sonnet-5-5` + budget 1024 → `claude-sonnet-5-5-low`.
+Claude 5.5 returned signed `thinking` blocks on a reasoning prompt (alias at budget 16384
+and exact `-high` at 8192); the low tier answered without a thinking block. 0 panics.
+
+**Rollout is per account, and that broke latency.** Right after the first deploy most
+requests took ~40 s: only account 42 served Gemini 4 Neon/Carbon/Argon and Claude 5.5
+(account 67 additionally served Hydrogen); the other nine answered 404
+`Requested entity was not found.`, and the failover loop's linear backoff (0+1+…+8 s)
+was paid on every request. Fix (`native_model_availability.go`): an upstream 404
+`NOT_FOUND` is remembered per account + exact wire model for 30 minutes, the account is
+then skipped without a round trip, and such switches (`FailoverKindModelUnavailable`) cost
+no backoff and no switch budget. Measured after the fix: median 2.5 s, max 7.8 s on the
+warm pass; 3.0 s / 12.9 s on the learning pass. The memory is in-process, so a restart
+re-learns it (83 upstream 404s for one full smoke).
+
+Capacity consequence: Gemini 4 and Claude 5.5 currently ride on one or two accounts.
+Their quota and the account concurrency cap of 10 bound throughput for those models
+until upstream extends the rollout.
+
+**agy 1.5.19 appeared during this work.** The second deploy's startup refresh logged
+`version=1.5.19 cl=1031513713`: version and changelist were extracted from a binary never
+handled by hand, and requests succeed with that identity. The local binary was still
+1.5.18, so the 1.5.19 wire (headers, envelope, model list) is NOT captured — only its
+advertised identity is known to be accepted. Re-capture when the local CLI updates.
+
+Fingerprint cache after deploy: one file, 235 MB. A container recreate empties that
+directory anyway, so production has not yet exercised the pruning path; it is covered by
+`TestPruneSupersededBinariesKeepsOnlyCurrentPlatformBuild`.
+
+Claude 4.6 flipped mid-session: `claude-sonnet-4-6` returned real answers before the
+first deploy and the "no longer available" notice afterwards. Treat 4.6 as retired in
+practice; the notice-as-answer follow-up above stands.
+
+Cleanup: ephemeral credential directory, the disposable header/limits addon and its six
+`hdr-*` artifacts deleted. The 27 sanitized captures and their metadata remain in the AGY
+workspace. OMP `models.yml`: backup `models.yml.backup-20261128-agy1518`; added
+`gemini-4-{neon,hydrogen,carbon,argon}` (google-level thinking, xhigh on Neon/Hydrogen)
+and `claude-{opus,sonnet}-5-5` (anthropic-messages, budget efforts) to the
+`antigravity-native` provider; 145 providers before and after, 0 lines removed. Context
+and output limits there are provider-reported; prices are inherited placeholders.
+
 ## AGY artifact and evidence source
 
 Hash-bound static-reversing artifact:
