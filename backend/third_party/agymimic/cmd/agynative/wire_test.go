@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"testing"
 )
@@ -100,7 +103,8 @@ func scrub(b []byte) string {
 
 // The expected bytes follow raw captures of agy.exe 1.5.19: field order, a
 // space after every comma, unescaped `<`/`&`/non-ASCII, sorted map keys, a
-// tool result sent as a `model` turn, and the numeric xhigh level.
+// tool result sent as a `model` turn, and the numeric xhigh level. The client
+// system prompt moves into the first user turn and agy's identity takes its place.
 func TestEnvelopeBytesMatchAgy(t *testing.T) {
 	c := fixtureCatalog(t)
 	target, _ := c.resolve("gemini-4-neon", "xhigh")
@@ -129,10 +133,10 @@ func TestEnvelopeBytesMatchAgy(t *testing.T) {
 	}
 
 	want := `{"project":"aicode-consumers", "requestId":"agent/UUID/TS/UUID/4", "request":{` +
-		`"contents":[{"role":"user", "parts":[{"text":"read a.txt"}]}, ` +
+		`"contents":[{"role":"user", "parts":[{"text":"<system_instructions>\nBe <brief> & é\n</system_instructions>"}, {"text":"read a.txt"}]}, ` +
 		`{"role":"model", "parts":[{"functionCall":{"id":"call_1", "name":"read_file", "args":{"limit":10, "path":"a.txt"}}, "thoughtSignature":"c2ln"}]}, ` +
 		`{"role":"model", "parts":[{"functionResponse":{"id":"call_1", "name":"read_file", "response":{"output":"hi"}}}]}], ` +
-		`"systemInstruction":{"role":"user", "parts":[{"text":"Be <brief> & é"}]}, ` +
+		`"systemInstruction":{"role":"user", "parts":[{"text":"<identity>\nYou are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.\nYou are working with a USER to solve their task.\nThe USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.\n</identity>"}]}, ` +
 		`"tools":[{"functionDeclarations":[{"name":"read_file", "description":"Read a file", "parameters":{"type":"object", "properties":{"limit":{"type":"integer"}, "path":{"type":"string", "description":"Path"}}, "required":["path"]}}]}], ` +
 		`"labels":{"cascade_id":"UUID", "last_step_index":"3", "model_enum":"MODEL_PLACEHOLDER_M535", "request_id":"UUID-1", "root_cascade_id":"UUID", "trajectory_id":"UUID", "trajectory_source":"CORTEX_TRAJECTORY_SOURCE_CLI", "used_claude":"false", "used_claude_conservative":"false", "used_non_gemini_model":"false"}, ` +
 		`"generationConfig":{"maxOutputTokens":262144, "thinkingConfig":{"includeThoughts":true, "thinkingLevel":100}}, ` +
@@ -149,5 +153,221 @@ func TestUnwrapEventLine(t *testing.T) {
 	}
 	if got := string(unwrapEventLine([]byte("\n"))); got != "\n" {
 		t.Fatalf("blank line changed: %q", got)
+	}
+}
+
+func decodeRequest(t *testing.T, body string) *clientRequest {
+	t.Helper()
+	req := &clientRequest{}
+	if err := json.Unmarshal([]byte(body), req); err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+// envelopeParts builds a request and returns its contents and systemInstruction
+// parts as compact JSON.
+func envelopeParts(t *testing.T, body string) (contents, system string) {
+	t.Helper()
+	target, _ := fixtureCatalog(t).resolve("gemini-4-neon", "")
+	out, err := buildEnvelope("p", target, decodeRequest(t, body), newSessions(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Request struct {
+			Contents          json.RawMessage `json:"contents"`
+			SystemInstruction struct {
+				Parts json.RawMessage `json:"parts"`
+			} `json:"systemInstruction"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(out, &env); err != nil {
+		t.Fatal(err)
+	}
+	return compact(t, env.Request.Contents), compact(t, env.Request.SystemInstruction.Parts)
+}
+
+func compact(t *testing.T, raw []byte) string {
+	t.Helper()
+	var b bytes.Buffer
+	if err := json.Compact(&b, raw); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func quoted(s string) string {
+	b, _ := appendString(nil, s)
+	return string(b)
+}
+
+func TestReshapeIsIdempotent(t *testing.T) {
+	contentsIn := `[{"role":"user","parts":[{"text":"<system_instructions>\nS\n</system_instructions>"},{"text":"hi"}]}]`
+	systemIn := `[{"text":` + quoted(agyIdentity+"\n") + `}]`
+	contents, system := envelopeParts(t, `{"systemInstruction":{"parts":`+systemIn+`},"contents":`+contentsIn+`}`)
+	if contents != contentsIn {
+		t.Errorf("contents changed\n got: %s\nwant: %s", contents, contentsIn)
+	}
+	if system != systemIn {
+		t.Errorf("systemInstruction changed\n got: %s\nwant: %s", system, systemIn)
+	}
+}
+
+func TestNoSystemInstructionSendsIdentity(t *testing.T) {
+	contentsIn := `[{"role":"user","parts":[{"text":"hi"}]}]`
+	contents, system := envelopeParts(t, `{"contents":`+contentsIn+`}`)
+	if contents != contentsIn {
+		t.Errorf("contents changed\n got: %s\nwant: %s", contents, contentsIn)
+	}
+	if want := `[{"text":` + quoted(agyIdentity) + `}]`; system != want {
+		t.Errorf("systemInstruction\n got: %s\nwant: %s", system, want)
+	}
+}
+
+func TestReshapeInsertsUserTurnBeforeNonUserStart(t *testing.T) {
+	contents, system := envelopeParts(t, `{
+	  "systemInstruction": {"parts": [{"text": "A"}, {"text": "B"}]},
+	  "contents": [{"role": "model", "parts": [{"text": "earlier"}]}, {"role": "user", "parts": [{"text": "go"}]}]
+	}`)
+	want := `[{"role":"user","parts":[{"text":"<system_instructions>\nA\n\nB\n</system_instructions>"}]},` +
+		`{"role":"model","parts":[{"text":"earlier"}]},{"role":"user","parts":[{"text":"go"}]}]`
+	if contents != want {
+		t.Errorf("contents\n got: %s\nwant: %s", contents, want)
+	}
+	if want := `[{"text":` + quoted(agyIdentity) + `}]`; system != want {
+		t.Errorf("systemInstruction\n got: %s\nwant: %s", system, want)
+	}
+}
+
+func TestUnsignedModelFunctionCallGetsSentinel(t *testing.T) {
+	contents, _ := envelopeParts(t, `{"contents": [
+	  {"role": "user", "parts": [{"text": "go"}]},
+	  {"role": "model", "parts": [
+	    {"thoughtSignature": "c2ln", "functionCall": {"name": "a", "args": {}}},
+	    {"functionCall": {"name": "b", "args": {}}},
+	    {"text": "note"}
+	  ]},
+	  {"role": "user", "parts": [{"functionResponse": {"name": "a", "response": {}}}, {"functionResponse": {"name": "b", "response": {}}}]}
+	]}`)
+	want := `[{"role":"user","parts":[{"text":"go"}]},` +
+		`{"role":"model","parts":[{"functionCall":{"name":"a","args":{}},"thoughtSignature":"c2ln"},` +
+		`{"functionCall":{"name":"b","args":{}},"thoughtSignature":"skip_thought_signature_validator"},{"text":"note"}]},` +
+		`{"role":"model","parts":[{"functionResponse":{"name":"a","response":{}}},{"functionResponse":{"name":"b","response":{}}}]}]`
+	if contents != want {
+		t.Errorf("contents\n got: %s\nwant: %s", contents, want)
+	}
+}
+
+func TestEffortFromHeaderOrBody(t *testing.T) {
+	c := fixtureCatalog(t)
+	level := func(v string) string {
+		return `{"contents":[],"generationConfig":{"temperature":1,"thinkingConfig":{"thinkingLevel":` + v + `}}}`
+	}
+	cases := []struct{ model, header, body, want string }{
+		{"gemini-4-neon", "", level(`"LOW"`), "gemini-4-neon-low"},
+		{"gemini-4-neon", "", level(`"minimal"`), "gemini-4-neon-low"},
+		{"gemini-4-neon", "", level(`100`), "gemini-4-neon-xhigh"},
+		{"gemini-4-neon", "", level(`"xhigh"`), "gemini-4-neon-xhigh"},
+		{"gemini-4-neon", "", level(`"MEDIUM"`), "gemini-4-neon-low"},           // clamped down
+		{"claude-sonnet-5-5", "", level(`"xhigh"`), "claude-sonnet-5-5-medium"}, // clamped down
+		{"gpt-oss-120b", "", level(`"low"`), "gpt-oss-120b-medium"},             // clamped up
+		{"gemini-4-neon", "", level(`"THINKING_LEVEL_UNSPECIFIED"`), "gemini-4-neon-high"},
+		{"gemini-4-neon", "", `{"contents":[]}`, "gemini-4-neon-high"},
+		{"gemini-4-neon", "low", level(`"xhigh"`), "gemini-4-neon-low"}, // header wins
+	}
+	for _, tc := range cases {
+		s, err := pickTarget(c, tc.model, tc.header, decodeRequest(t, tc.body))
+		if err != nil || s.ID != tc.want {
+			t.Errorf("pickTarget(%q, %q, %s) = %v, %v; want %s", tc.model, tc.header, tc.body, s, err, tc.want)
+		}
+	}
+	// A header effort the family lacks is still refused, body or not.
+	if s, err := pickTarget(c, "gemini-4-neon", "medium", decodeRequest(t, level(`"low"`))); err == nil {
+		t.Errorf("header medium on gemini-4-neon = %s; want an error", s.ID)
+	}
+}
+
+func TestRequestCredentialForms(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    credential
+		ok      bool
+	}{
+		{"bearer", map[string]string{"Authorization": "Bearer tok", "X-Agy-Project": "proj"}, credential{"tok", "proj"}, true},
+		{"raw api key", map[string]string{"x-goog-api-key": "tok"}, credential{"tok", consumerProject}, true},
+		{"raw api key with project header", map[string]string{"x-goog-api-key": "tok", "X-Agy-Project": "proj"}, credential{"tok", "proj"}, true},
+		{"json api key", map[string]string{"x-goog-api-key": `{"token":"tok","projectId":"proj"}`}, credential{"tok", "proj"}, true},
+		{"json api key without project", map[string]string{"x-goog-api-key": `{"token":"tok"}`}, credential{"tok", consumerProject}, true},
+		{"bearer before api key", map[string]string{"Authorization": "Bearer tok", "x-goog-api-key": "other"}, credential{"tok", consumerProject}, true},
+		{"bad json api key", map[string]string{"x-goog-api-key": `{"token":`}, credential{}, false},
+		{"none", map[string]string{}, credential{}, false},
+	}
+	for _, tc := range cases {
+		r := httptest.NewRequest(http.MethodPost, "/agy/models", nil)
+		for k, v := range tc.headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		got, ok := requestCredential(w, r)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("%s: got %+v, %v; want %+v, %v", tc.name, got, ok, tc.want, tc.ok)
+		}
+		if !ok && w.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status %d; want 401", tc.name, w.Code)
+		}
+	}
+}
+
+func TestDerivedSessionKeyFollowsConversation(t *testing.T) {
+	cred := credential{token: "tok", project: "p"}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	system := `"systemInstruction":{"parts":[{"text":"S"}]}`
+	first := decodeRequest(t, `{`+system+`,"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`)
+	later := decodeRequest(t, `{`+system+`,"contents":[{"role":"user","parts":[{"text":"hello"}]},`+
+		`{"role":"model","parts":[{"text":"hi"}]},{"role":"user","parts":[{"text":"more"}]}]}`)
+	other := decodeRequest(t, `{`+system+`,"contents":[{"role":"user","parts":[{"text":"bye"}]}]}`)
+
+	k1, k2 := conversationKey(r, cred, first), conversationKey(r, cred, later)
+	if k1 == "" || k1 != k2 {
+		t.Fatalf("keys of one conversation differ: %q vs %q", k1, k2)
+	}
+	if k3 := conversationKey(r, cred, other); k3 == k1 {
+		t.Fatalf("different first texts share key %q", k3)
+	}
+	if k := conversationKey(r, credential{project: "q"}, first); k == k1 {
+		t.Fatalf("different projects share key %q", k)
+	}
+	withHeader := httptest.NewRequest(http.MethodPost, "/", nil)
+	withHeader.Header.Set(headerSession, "s1")
+	if k := conversationKey(withHeader, cred, first); k != "p\x00s1" {
+		t.Fatalf("header key = %q", k)
+	}
+
+	target, _ := fixtureCatalog(t).resolve("gemini-4-neon", "")
+	ss := newSessions()
+	trajectory := func(req *clientRequest) string {
+		out, err := buildEnvelope("p", target, req, ss, conversationKey(r, cred, req))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var env struct {
+			Request struct {
+				Labels struct {
+					TrajectoryID string `json:"trajectory_id"`
+				} `json:"labels"`
+			} `json:"request"`
+		}
+		if err := json.Unmarshal(out, &env); err != nil {
+			t.Fatal(err)
+		}
+		return env.Request.Labels.TrajectoryID
+	}
+	if a, b := trajectory(first), trajectory(later); a == "" || a != b {
+		t.Fatalf("trajectory ids differ across one conversation: %q vs %q", a, b)
+	}
+	if a, b := trajectory(first), trajectory(other); a == b {
+		t.Fatalf("different conversations share trajectory %q", a)
 	}
 }

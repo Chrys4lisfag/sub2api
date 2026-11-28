@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -171,9 +172,12 @@ func parseCatalog(raw []byte) (*catalog, error) {
 	return c, nil
 }
 
+// effortOrder ranks the thinking efforts agy offers, lowest first.
+var effortOrder = []string{"low", "medium", "high", "xhigh"}
+
 // cutEffortSuffix splits "gpt-oss-120b-medium" into its base and effort.
 func cutEffortSuffix(id string) (base, effort string, ok bool) {
-	for _, effort := range []string{"low", "medium", "high", "xhigh"} {
+	for _, effort := range effortOrder {
 		if base, ok := strings.CutSuffix(id, "-"+effort); ok && base != "" {
 			return base, effort, true
 		}
@@ -181,11 +185,15 @@ func cutEffortSuffix(id string) (base, effort string, ok bool) {
 	return "", "", false
 }
 
+func modelKey(model string) string {
+	return strings.TrimPrefix(strings.TrimSpace(model), "models/")
+}
+
 // resolve maps a client model and effort to the SKU sent upstream. An exact
 // SKU ID is honored as given; a family name takes the requested effort, or the
 // family default when none is given.
 func (c *catalog) resolve(model, effort string) (*sku, error) {
-	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	model = modelKey(model)
 	effort = strings.ToLower(strings.TrimSpace(effort))
 	if f := c.byFamily[model]; f != nil {
 		if effort == "" {
@@ -200,6 +208,33 @@ func (c *catalog) resolve(model, effort string) (*sku, error) {
 		return s, nil
 	}
 	return nil, fmt.Errorf("model %q is not offered to this account", model)
+}
+
+// resolveNearest is resolve for an effort read from the request body: a family
+// lacking that effort takes its nearest one, preferring a lower effort.
+func (c *catalog) resolveNearest(model, effort string) (*sku, error) {
+	if f := c.byFamily[modelKey(model)]; f != nil && f.Tiers[effort] == nil {
+		effort = f.nearestEffort(effort)
+	}
+	return c.resolve(model, effort)
+}
+
+func (f *family) nearestEffort(effort string) string {
+	at := slices.Index(effortOrder, effort)
+	if at < 0 {
+		return f.Default
+	}
+	for i := at - 1; i >= 0; i-- {
+		if f.Tiers[effortOrder[i]] != nil {
+			return effortOrder[i]
+		}
+	}
+	for i := at + 1; i < len(effortOrder); i++ {
+		if f.Tiers[effortOrder[i]] != nil {
+			return effortOrder[i]
+		}
+	}
+	return f.Default
 }
 
 // catalogs caches one catalog per Cloud Code project (one per account).

@@ -15,13 +15,122 @@ import (
 
 // clientRequest is the Gemini generateContent body a client sends. Its
 // generationConfig and toolConfig are not forwarded: agy sends a fixed
-// generationConfig per SKU and no toolConfig.
+// generationConfig per SKU and no toolConfig. Only the thinking level is read,
+// to pick the SKU.
 type clientRequest struct {
 	Contents          json.RawMessage `json:"contents"`
 	SystemInstruction *struct {
 		Parts json.RawMessage `json:"parts"`
 	} `json:"systemInstruction"`
-	Tools json.RawMessage `json:"tools"`
+	Tools            json.RawMessage `json:"tools"`
+	GenerationConfig *struct {
+		ThinkingConfig *struct {
+			ThinkingLevel json.RawMessage `json:"thinkingLevel"`
+		} `json:"thinkingConfig"`
+	} `json:"generationConfig"`
+}
+
+// bodyEffort maps generationConfig.thinkingConfig.thinkingLevel to an effort:
+// the effort names in any case, `minimal` as low and the number 100 (agy's
+// xhigh level) as xhigh. Anything else yields "".
+func (req *clientRequest) bodyEffort() string {
+	if req.GenerationConfig == nil || req.GenerationConfig.ThinkingConfig == nil {
+		return ""
+	}
+	raw := req.GenerationConfig.ThinkingConfig.ThinkingLevel
+	var level string
+	if json.Unmarshal(raw, &level) == nil {
+		switch level = strings.ToLower(strings.TrimSpace(level)); level {
+		case "minimal":
+			return "low"
+		case "low", "medium", "high", "xhigh":
+			return level
+		}
+		return ""
+	}
+	var number float64
+	if json.Unmarshal(raw, &number) == nil && number == 100 {
+		return "xhigh"
+	}
+	return ""
+}
+
+// firstUserText is the text of the client's first user turn, its parts joined
+// by a blank line.
+func firstUserText(raw json.RawMessage) string {
+	var turns []struct {
+		Role  string `json:"role"`
+		Parts []struct {
+			Text string `json:"text"`
+		} `json:"parts"`
+	}
+	if json.Unmarshal(raw, &turns) != nil {
+		return ""
+	}
+	for _, turn := range turns {
+		if turn.Role == "user" {
+			texts := make([]string, 0, len(turn.Parts))
+			for _, p := range turn.Parts {
+				if p.Text != "" {
+					texts = append(texts, p.Text)
+				}
+			}
+			return strings.Join(texts, "\n\n")
+		}
+	}
+	return ""
+}
+
+// agyIdentity is the system instruction agy sends; upstream rejects other
+// system prompts there, so a client's own prompt moves into the first user turn.
+const agyIdentity = `<identity>
+You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.
+You are working with a USER to solve their task.
+The USER will send you requests, which you must always prioritize addressing. User requests are enclosed within <USER_REQUEST> tags.
+</identity>`
+
+// skipSignature is the thoughtSignature Gemini accepts on a function call that
+// carries none, such as one made by another model.
+const skipSignature = "skip_thought_signature_validator"
+
+// reshapeSystem returns the systemInstruction parts to send. A client prompt
+// other than agyIdentity is moved to the front of the first user turn as one
+// `<system_instructions>` part (a new leading user turn when the conversation
+// starts otherwise) and agyIdentity is sent in its place. A request already in
+// that shape is left unchanged.
+func reshapeSystem(req *clientRequest, contents *shaped) (any, error) {
+	identity := []any{ordered{{"text", agyIdentity}}}
+	if req.SystemInstruction == nil || len(req.SystemInstruction.Parts) == 0 || string(req.SystemInstruction.Parts) == "null" {
+		return identity, nil
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(req.SystemInstruction.Parts, &parts); err != nil {
+		return nil, fmt.Errorf("systemInstruction: %w", err)
+	}
+	texts := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p.Text != "" {
+			texts = append(texts, p.Text)
+		}
+	}
+	text := strings.Join(texts, "\n\n")
+	switch strings.TrimSpace(text) {
+	case agyIdentity:
+		return decodeShaped(req.SystemInstruction.Parts, partsShape)
+	case "":
+		return identity, nil
+	}
+	instructions := map[string]any{"text": "<system_instructions>\n" + text + "\n</system_instructions>"}
+	turns, _ := contents.value.([]any)
+	if first, _ := turns[0].(map[string]any); first != nil && first["role"] == "user" {
+		firstParts, _ := first["parts"].([]any)
+		first["parts"] = append([]any{instructions}, firstParts...)
+	} else {
+		contents.value = append([]any{map[string]any{"role": "user", "parts": []any{instructions}}}, turns...)
+	}
+	return identity, nil
 }
 
 // wireThinkingLevel is the value agy sends for a SKU's numbered level; the
@@ -88,23 +197,31 @@ func normalizeTools(raw json.RawMessage) (any, error) {
 // turn and tool result.
 //
 // agy sends a tool result as a `model` turn; Gemini clients send it as `user`.
-func normalizeContents(raw json.RawMessage) (any, int, error) {
+// A model function call without a thoughtSignature gets skipSignature.
+func normalizeContents(raw json.RawMessage) (shaped, int, error) {
 	contents, err := decodeShaped(raw, contentsShape)
 	if err != nil {
-		return nil, 0, fmt.Errorf("contents: %w", err)
+		return shaped{}, 0, fmt.Errorf("contents: %w", err)
 	}
 	turns, ok := contents.value.([]any)
 	if !ok || len(turns) == 0 {
-		return nil, 0, fmt.Errorf("contents: expected a non-empty array")
+		return shaped{}, 0, fmt.Errorf("contents: expected a non-empty array")
 	}
 	steps := 0
 	for _, turn := range turns {
 		content, _ := turn.(map[string]any)
 		parts, _ := content["parts"].([]any)
+		fromModel := content["role"] == "model"
 		results := 0
 		for _, part := range parts {
-			if p, _ := part.(map[string]any); p["functionResponse"] != nil {
+			p, _ := part.(map[string]any)
+			if p["functionResponse"] != nil {
 				results++
+			}
+			if fromModel && p["functionCall"] != nil {
+				if sig, _ := p["thoughtSignature"].(string); sig == "" {
+					p["thoughtSignature"] = skipSignature
+				}
 			}
 		}
 		if results > 0 && results == len(parts) {
@@ -180,6 +297,10 @@ func buildEnvelope(project string, s *sku, req *clientRequest, ss *sessions, ses
 	if err != nil {
 		return nil, err
 	}
+	system, err := reshapeSystem(req, &contents)
+	if err != nil {
+		return nil, err
+	}
 	tools, err := normalizeTools(req.Tools)
 	if err != nil {
 		return nil, err
@@ -200,13 +321,9 @@ func buildEnvelope(project string, s *sku, req *clientRequest, ss *sessions, ses
 		{"used_non_gemini_model", strconv.FormatBool(!strings.HasPrefix(s.ID, "gemini"))},
 	}
 
-	request := ordered{{"contents", contents}}
-	if req.SystemInstruction != nil && len(req.SystemInstruction.Parts) > 0 {
-		parts, err := decodeShaped(req.SystemInstruction.Parts, partsShape)
-		if err != nil {
-			return nil, fmt.Errorf("systemInstruction: %w", err)
-		}
-		request = append(request, field{"systemInstruction", ordered{{"role", "user"}, {"parts", parts}}})
+	request := ordered{
+		{"contents", contents},
+		{"systemInstruction", ordered{{"role", "user"}, {"parts", system}}},
 	}
 	if tools != nil {
 		request = append(request, field{"tools", tools})

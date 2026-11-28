@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -45,6 +47,7 @@ const (
 	headerProject = "X-Agy-Project"
 	headerEffort  = "X-Agy-Effort"
 	headerSession = "X-Agy-Session"
+	headerAPIKey  = "X-Goog-Api-Key"
 
 	modelsPrefix = "/v1beta/models/"
 	streamSuffix = ":streamGenerateContent"
@@ -108,17 +111,71 @@ func noteVersionRejection(body []byte) {
 	}
 }
 
+// requestCredential reads the account a request acts for: a bearer token with
+// an optional X-Agy-Project, or x-goog-api-key holding the raw token or
+// {"token":…,"projectId":…}, the header stock Gemini clients put their key in.
 func requestCredential(w http.ResponseWriter, r *http.Request) (credential, bool) {
+	project := r.Header.Get(headerProject)
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || token == "" {
-		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing Authorization bearer token")
+		token, project = apiKeyCredential(r.Header.Get(headerAPIKey), project)
+	}
+	if token == "" {
+		writeError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing Authorization bearer token or x-goog-api-key")
 		return credential{}, false
 	}
-	project := r.Header.Get(headerProject)
 	if project == "" {
 		project = consumerProject
 	}
 	return credential{token: token, project: project}, true
+}
+
+// apiKeyCredential splits an x-goog-api-key value into token and project; a
+// JSON key without projectId keeps the given project.
+func apiKeyCredential(value, project string) (string, string) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, "{") {
+		return value, project
+	}
+	var key struct {
+		Token     string `json:"token"`
+		ProjectID string `json:"projectId"`
+	}
+	if json.Unmarshal([]byte(value), &key) != nil {
+		return "", project
+	}
+	if key.ProjectID != "" {
+		project = key.ProjectID
+	}
+	return key.Token, project
+}
+
+// pickTarget chooses the SKU: the X-Agy-Effort header, else the body's
+// thinking level, else the family default. Only a body effort the family
+// lacks is clamped to its nearest one; a header effort must exist.
+func pickTarget(cat *catalog, model, headerEffort string, req *clientRequest) (*sku, error) {
+	if strings.TrimSpace(headerEffort) != "" {
+		return cat.resolve(model, headerEffort)
+	}
+	if effort := req.bodyEffort(); effort != "" {
+		return cat.resolveNearest(model, effort)
+	}
+	return cat.resolve(model, "")
+}
+
+// conversationKey names the session a request continues: X-Agy-Session when
+// given, else a hash of the client's first user text, which stays the same for
+// every request of one conversation. With neither, the request is one-off.
+func conversationKey(r *http.Request, cred credential, req *clientRequest) string {
+	if key := r.Header.Get(headerSession); key != "" {
+		return cred.project + "\x00" + key
+	}
+	text := firstUserText(req.Contents)
+	if text == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(text))
+	return cred.project + "\x01" + hex.EncodeToString(sum[:])
 }
 
 func (s *server) handleIdentity(w http.ResponseWriter, _ *http.Request) {
@@ -256,16 +313,12 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 		relayError(w, err)
 		return
 	}
-	target, err := cat.resolve(model, r.Header.Get(headerEffort))
+	target, err := pickTarget(cat, model, r.Header.Get(headerEffort), &req)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "NOT_FOUND", err.Error())
 		return
 	}
-	sessionKey := r.Header.Get(headerSession)
-	if sessionKey != "" {
-		sessionKey = cred.project + "\x00" + sessionKey
-	}
-	payload, err := buildEnvelope(cred.project, target, &req, s.sessions, sessionKey)
+	payload, err := buildEnvelope(cred.project, target, &req, s.sessions, conversationKey(r, cred, &req))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
 		return
