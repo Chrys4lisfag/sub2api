@@ -77,6 +77,10 @@ type AntigravityNativeGatewayService struct {
 	metricsCache   map[int64]*nativeMetricsEntry
 
 	usageCacheMu sync.Mutex
+
+	// modelAvailability remembers per-account upstream 404s for a wire
+	// model so non-entitled accounts are skipped without a round trip.
+	modelAvailability nativeModelAvailability
 }
 
 type nativeCacheEntry struct {
@@ -447,6 +451,11 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 		body = antigravity.NormalizeLevelTierBody(body, wireModel)
 	}
 
+	// Skip an account upstream already said cannot see this model.
+	if s.modelAvailability.isUnavailable(account.ID, wireModel, time.Now()) {
+		return nil, nativeModelUnavailableError(wireModel, false)
+	}
+
 	// Run the tool-list preprocessing pipeline (schema normalize +
 	// optional call_mcp_tool aggregator + agy_list_tools decl injection
 	// + MCP catalog injection). Behavior is driven by the global
@@ -658,12 +667,18 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.nativeMarkFamilyExhaustedInCache(ctx, account, originalModel, raw)
 		}
+		kind := FailoverKindUnspecified
+		if nativeUpstreamModelNotFound(resp.StatusCode, raw) {
+			s.modelAvailability.markUnavailable(account.ID, wireModel, time.Now())
+			kind = FailoverKindModelUnavailable
+		}
 		return nil, &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           raw,
 			ResponseHeaders:        resp.Header,
 			PassthroughVerbatim:    true,
 			RetryableOnSameAccount: isAntigravityVersionRejection(resp.StatusCode, raw),
+			Kind:                   kind,
 		}
 	}
 

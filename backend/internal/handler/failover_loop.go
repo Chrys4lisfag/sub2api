@@ -76,7 +76,11 @@ type FailoverState struct {
 	LastFailoverErr         *service.UpstreamFailoverError
 	ForceCacheBilling       bool
 	hasBoundSession         bool
+	modelUnavailableSkips   int
 }
+
+// maxModelUnavailableSkips caps free model-unavailable skips per request.
+const maxModelUnavailableSkips = 256
 
 // NewFailoverState 创建 failover 状态
 func NewFailoverState(maxSwitches int, hasBoundSession bool) *FailoverState {
@@ -113,6 +117,18 @@ func (s *FailoverState) HandleFailoverError(
 			zap.Int("retry_max", semanticEmptyMaxRetries),
 		)
 		return FailoverExhausted
+	}
+
+	// This account cannot serve the model; another may. Exclude it and move
+	// on at once: no backoff (nothing is degraded) and no charge against the
+	// switch budget (a pool where only a few accounts have a newly rolled-out
+	// model would otherwise exhaust it before reaching one of them). Each skip
+	// excludes a distinct account, so the loop ends when selection runs dry;
+	// the cap only guards against a selector that ignores exclusions.
+	if failoverErr.Kind == service.FailoverKindModelUnavailable && s.modelUnavailableSkips < maxModelUnavailableSkips {
+		s.modelUnavailableSkips++
+		s.FailedAccountIDs[accountID] = struct{}{}
+		return FailoverContinue
 	}
 
 	// 同账号重试：对 RetryableOnSameAccount 的临时性错误，先在同一账号上重试

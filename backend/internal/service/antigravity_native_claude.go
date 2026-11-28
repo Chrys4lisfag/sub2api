@@ -133,6 +133,11 @@ func (s *AntigravityNativeGatewayService) Forward(
 		}
 	}
 
+	// Skip an account upstream already said cannot see this model.
+	if s.modelAvailability.isUnavailable(account.ID, mappedModel, time.Now()) {
+		return nil, nativeModelUnavailableError(mappedModel, true)
+	}
+
 	// Same proactive guards as ForwardGemini so a dead or exhausted account
 	// fails over instead of burning the request.
 	if s.nativeIsReauthRequired(account.ID) {
@@ -423,11 +428,18 @@ func (s *AntigravityNativeGatewayService) claudeUpstreamFailure(
 		s.nativeMarkFamilyExhaustedInCache(ctx, account, mappedModel, raw)
 	}
 
+	kind := FailoverKindUnspecified
+	if nativeUpstreamModelNotFound(resp.StatusCode, raw) {
+		s.modelAvailability.markUnavailable(account.ID, mappedModel, time.Now())
+		kind = FailoverKindModelUnavailable
+	}
+
 	return &UpstreamFailoverError{
 		StatusCode:             resp.StatusCode,
 		ResponseBody:           claudeErrorBody(resp.StatusCode, raw),
 		ResponseHeaders:        http.Header{"Content-Type": []string{"application/json"}},
 		RetryableOnSameAccount: retryable,
+		Kind:                   kind,
 	}
 }
 

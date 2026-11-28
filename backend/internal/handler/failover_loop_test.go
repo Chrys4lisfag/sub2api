@@ -871,3 +871,33 @@ func TestPrepareGeminiFailoverRetry(t *testing.T) {
 		require.Equal(t, "gemini-3.6-flash-high", gotModel)
 	}
 }
+
+// A pool where only the last account has a newly rolled-out model must reach
+// it: skipping accounts that cannot serve the model is immediate and does not
+// spend the switch budget (production 2026-11-28: 9 non-entitled accounts
+// cost 36 s of backoff and nearly the whole budget).
+func TestHandleFailoverError_ModelUnavailableSkipsAreFreeAndImmediate(t *testing.T) {
+	mock := &mockTempUnscheduler{}
+	fs := NewFailoverState(3, false)
+	notHere := &service.UpstreamFailoverError{StatusCode: 404, Kind: service.FailoverKindModelUnavailable}
+
+	start := time.Now()
+	for accountID := int64(1); accountID <= 9; accountID++ {
+		action := fs.HandleFailoverError(context.Background(), mock, accountID, service.PlatformAntigravityNative, notHere)
+		require.Equal(t, FailoverContinue, action, "account %d", accountID)
+	}
+	require.Less(t, time.Since(start), 200*time.Millisecond, "no backoff between skips")
+	require.Equal(t, 0, fs.SwitchCount, "skips must not consume the switch budget")
+	require.Len(t, fs.FailedAccountIDs, 9, "every skipped account is excluded from reselection")
+	require.Same(t, notHere, fs.LastFailoverErr, "the 404 is what the caller sees if no account has the model")
+
+	// When selection then runs dry, the request ends rather than retrying.
+	require.Equal(t, FailoverExhausted, fs.HandleSelectionExhausted(context.Background()))
+
+	// A real failure afterwards still uses the normal, budgeted path.
+	fs2 := NewFailoverState(1, false)
+	require.Equal(t, FailoverContinue, fs2.HandleFailoverError(context.Background(), mock, 1, service.PlatformGemini, notHere))
+	require.Equal(t, FailoverContinue, fs2.HandleFailoverError(context.Background(), mock, 2, service.PlatformGemini, &service.UpstreamFailoverError{StatusCode: 500}))
+	require.Equal(t, 1, fs2.SwitchCount)
+	require.Equal(t, FailoverExhausted, fs2.HandleFailoverError(context.Background(), mock, 3, service.PlatformGemini, &service.UpstreamFailoverError{StatusCode: 500}))
+}

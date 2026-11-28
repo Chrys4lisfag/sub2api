@@ -583,6 +583,11 @@ const (
 	// FailoverKindUpstream — generic upstream 5xx / 4xx that doesn't fit the
 	// buckets above; kept last so future callers pick a specific bucket first.
 	FailoverKindUpstream
+	// FailoverKindModelUnavailable — this account cannot serve the requested
+	// model (upstream 404 NOT_FOUND, or a remembered one). Another account
+	// may; the switch is free: no backoff and no charge against the switch
+	// budget, because nothing about the account or the upstream is degraded.
+	FailoverKindModelUnavailable
 )
 
 // String returns a stable slog-friendly label for the kind. Used in log
@@ -600,6 +605,8 @@ func (k FailoverKind) String() string {
 		return "auth"
 	case FailoverKindUpstream:
 		return "upstream"
+	case FailoverKindModelUnavailable:
+		return "model_unavailable"
 	default:
 		return "unspecified"
 	}
