@@ -19,7 +19,6 @@ package antigravity_native
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -27,6 +26,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyutil"
 	"github.com/koval/agymimic/api"
 	agyauth "github.com/koval/agymimic/auth"
+	agytransport "github.com/koval/agymimic/transport"
 )
 
 // NewProxyHTTPClient returns an *http.Client whose Transport routes every
@@ -54,41 +54,11 @@ func NewProxyHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, e
 	return &http.Client{Transport: tr, Timeout: timeout}, nil
 }
 
-// defaultTransport returns the canonical agymimic-backed Transport used by
-// every native account, with or without a proxy. Tuning notes:
-//
-//   - ForceAttemptHTTP2 = false — match real agy.exe (HTTP/1.1 chunked to
-//     cloudcode-pa, verified via Frida capture May 2026).
-//
-//   - MaxIdleConnsPerHost = 16 — Go's stdlib default is 2, which silently
-//     forces all but two concurrent requests to pay TCP+TLS handshake.
-//     With 16 we cover the typical worst case of concurrent omp turns or
-//     multiple users sharing an account without re-dialing.
-//
-//   - IdleConnTimeout = 5 min — covers the long pauses between turns in an
-//     agentic conversation. Default 90 s often expires mid-conversation
-//     when the user is thinking / running a tool that takes a minute+.
-//
-//   - DialContext.KeepAlive = 30 s — keeps the kernel-side TCP socket
-//     warm across NAT/firewall idle timers so the pooled connection
-//     isn't silently disconnected by intermediaries.
-//
-// Mirrors the tuning we apply directly in agymimic/api/client.go::New().
-// Both call sites must stay aligned — the native gateway uses BOTH the
-// agymimic-built client (no proxy or direct) AND this adapter (per-account
-// proxy), and they should behave identically once on the wire.
+// defaultTransport returns the transport every native account uses, with or
+// without a proxy. It is agymimic's: HTTP/1.1 only, agy.exe's TLS ClientHello
+// and a connection pool sized for concurrent agent turns.
 func defaultTransport() *http.Transport {
-	return &http.Transport{
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       5 * time.Minute,
-		ResponseHeaderTimeout: 60 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-	}
+	return agytransport.New()
 }
 
 // NewAPIClient builds an agymimic api.Client for one account using its

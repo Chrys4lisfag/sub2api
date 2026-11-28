@@ -1976,3 +1976,115 @@ A candidate fix graduates only when:
 5. a valid function-call-plus-empty-STOP control still succeeds;
 6. malformed/safety/MAX_TOKENS cases remain distinguishable;
 7. disposable processes and overrides are removed afterward, while credentials or evidence under an explicit retention instruction remain ACL-private and are never deleted.
+
+## TLS ClientHello of agy vs our clients (measured 2026-11-28)
+
+Method: loopback CONNECT pass-through proxy that records the first TLS record, no
+MITM. `agy.exe` run with `HTTPS_PROXY` set; same for Bun and Go test programs.
+The reference is **agy 1.5.19** (sha256 `32cae15a…dfd5e`, cl `1031513713`): the local
+install updated itself from 1.5.18 at 15:21 that day, before the capture.
+`go version -m agy.exe` reports `go1.28-20261102-RC01 cl/1012564305 X:boringcrypto`,
+a Google toolchain fork.
+
+agy 1.5.19 to `daily-cloudcode-pa.googleapis.com` (JA3 md5 `03117a8ed39ef02427ebbc39f121275c`):
+
+- ciphers `c02b c02f c02c c030 cca9 cca8 c009 c013 c00a c014 1301 1302 1303`, no GREASE
+- extension order `0 11 65281 23 18 5 10 13 50 16 43 51`
+- groups `4588 4587 4589 29 23 24 25` (X25519MLKEM768, SecP256r1MLKEM768,
+  SecP384r1MLKEM1024, X25519, P-256, P-384, P-521); key shares `4588` + `29`
+- signature_algorithms (ext 13) `0904 0905 0906 0804 0403 0807 0805 0806 0401 0501 0601 0503 0603`
+- signature_algorithms_cert (ext 50) `0904 0905 0906 0804 0403 0807 0805 0806 0401 0501 0601 0503 0603 0201 0203`
+- ALPN `http/1.1` only for cloudcode-pa, www.googleapis.com and lh3.googleusercontent.com;
+  `h2, http/1.1` for play.googleapis.com and the auto-updater
+- CONNECT request to a proxy carries `Host` and `User-Agent`
+
+| client | result |
+|---|---|
+| Bun 1.3 `fetch` | unrelated hello: TLS 1.3 suites first, RSA suites, extensions 35/45/21, groups `29 23 24` only |
+| Go 1.26.5, old sub2api transport (custom `DialContext`, no `NextProtos`) | no ALPN extension, no ML-DSA in ext 13 |
+| Go 1.26.5 with `go 1.22` in go.mod | additionally loses the ML-KEM groups (GODEBUG defaults follow the go.mod version) and adds cipher `c012` |
+| **Go 1.27.4 (public), `go 1.27.4` in go.mod, `agymimic/transport.New()`** | ciphers, extension order, groups, key shares, ext 13, ALPN and CONNECT headers identical to agy. **One difference left:** ext 50 lacks the three ML-DSA entries (`0804 … 0203` only, 6 bytes shorter) |
+
+What that means:
+
+- JA3 and JA4 are computed from ciphers, extension ids, groups, ALPN and ext 13, so both
+  are identical to agy's. A fingerprint that also reads ext 50 would still tell us apart.
+- crypto/tls has no knob for ext 50. Closing the gap needs uTLS with an explicit spec.
+  http.Transport only uses a custom TLS dialer for direct connections, so per-account
+  HTTP proxies would also need a hand-written CONNECT dialer. Not done.
+- A pure TypeScript/Bun client can never match; the OMP provider sends through the Go relay.
+
+Shipped (uncommitted at the time of writing):
+
+- `backend/third_party/agymimic/transport`: the shared transport plus
+  `TestClientHelloMatchesAgy`, which fails when a toolchain bump changes the compared
+  fields (it does not compare ext 50).
+- `api.New` and `antigravity_native.defaultTransport` use it; go.mod of agymimic and
+  backend, the three Dockerfiles and the CI Go pins moved to 1.27.4. `docker-publish.yml`
+  had a separate hard-coded `1.26.3`; it now reads `backend/go.mod`.
+- Verified by capture: sub2api's `NewProxyHTTPClient` and the relay both produce the row above.
+
+## agy 1.5.19 request bytes (raw capture, 2026-11-28)
+
+Earlier captures went through a sanitizer that re-serialized JSON, which hid byte-level
+facts and sorted keys. Raw request bodies of agy 1.5.19 show:
+
+- Serialized with protojson: **every comma is followed by a space**, colons are not;
+  `<`, `>`, `&` and non-ASCII are written raw (no `\u003c`). The comma spacing is a
+  protojson per-build quirk; only 1.5.19 was measured.
+- Tool declaration key order is `name, description, parameters` (the sanitized 1.5.18
+  note saying `description, name, parameters` was the sanitizer's sort). Schema keys come
+  in proto field order (`type, description, enum`, `type, properties, required`);
+  `properties` keys and tool `args` are sorted (proto map / Struct).
+- Part key order: `functionCall {id, name, args}` then `thoughtSignature`;
+  `functionResponse {id, name, response}`.
+- **A tool result is sent as a `model` turn**: after one tool round trip the roles are
+  `user, model, model`. Step numbering confirmed: requestId step 3, `last_step_index` 2,
+  `request_id` suffix 1.
+- `project` is the constant `aicode-consumers` for a consumer account, in the envelope and
+  in every account call (`fetchAvailableModels`, `retrieveUserQuotaSummary`,
+  `fetchUserInfo`, `listExperiments`, `fetchAdminControls` all send `{"project":"aicode-consumers"}`).
+  `loadCodeAssist` sends `{"metadata":{"ideType":"ANTIGRAVITY"}}`.
+- Header order: `Host, User-Agent, Content-Length, Authorization, Content-Type, Accept-Encoding`. HTTP/1.1.
+- `agy --effort` accepts `low|medium|high|xhigh|max`. `agy models` prints the picker roster,
+  which is `agentModelSorts` of `fetchAvailableModels`; `groupedModels` there maps each
+  single family name to its `supportedThinkingLevels[].thinkingSuffix`.
+- The sub2api gateway still sends its older `checkpoint` profile, not this agent envelope.
+
+## agynative relay and the OMP `antigravity-direct` provider (2026-11-28)
+
+- `backend/third_party/agymimic/cmd/agynative`: loopback relay. Takes Gemini
+  `streamGenerateContent` requests and sends them as agy would (envelope, protojson-style
+  bytes, headers, transport). Holds no credentials; each request carries its own token.
+  Endpoints: `/v1beta/models/<model>:streamGenerateContent`, `/agy/models`, `/agy/quota`,
+  `/agy/identity`, `/agy/oauth/{start,finish,refresh}`. Secret in
+  `AGYNATIVE_SECRET`, header `X-Agy-Secret`; exits when stdin closes.
+- Model is a single family name; `X-Agy-Effort` picks `<family>-<effort>`. Roster and
+  per-SKU `model_enum` / `maxOutputTokens` / thinking level come from the account's
+  `fetchAvailableModels` (cached 10 min). Client `generationConfig` and `toolConfig` are
+  dropped, as agy sends a fixed config and no toolConfig. Orchestrator models are not
+  offered: no agy request for them was captured.
+- Advertised version and changelist: `fingerprint.Install` with `--cache-dir`, persisted to
+  `identity.json` there so a restart advertises the last known build at once.
+- Release: tag `agynative-v<version>` runs `.github/workflows/agynative-release.yml`
+  (tests, six targets, `SHA256SUMS`). OMP pins the SHA-256 of each asset, computed from a
+  local build with the same flags; **if CI output differs, OMP's install fails its
+  checksum** and the pins in `packages/ai/src/providers/antigravity-direct/relay.ts` must
+  be updated from `SHA256SUMS`.
+- OMP provider id is `antigravity-direct`, not `antigravity-native`: the personal
+  `models.yml` already defines a provider of that name pointing at this gateway.
+
+### agy sign-in request (from `agy acp --login` 1.5.19, 2026-11-28)
+
+`https://accounts.google.com/o/oauth2/v2/auth` with parameters in alphabetical order:
+`access_type=offline`, `client_id`, `code_challenge`, `code_challenge_method=S256`,
+`prompt=consent`, `redirect_uri=https://antigravity.google/oauth-callback`,
+`response_type=code`, `scope`, `state`.
+
+Scopes, in order: `cloud-platform`, `userinfo.email`, `userinfo.profile`, `cclog`,
+`experimentsandconfigs`, **`aicode`**, **`openid`**. The callback page shows the code and
+the user pastes it; nothing listens on localhost in this mode.
+
+The relay uses exactly this. `agymimic/internal` `OAuthScopes` (five scopes, no `aicode`
+or `openid`) and its `localhost:51121` redirect are older and still what the sub2api
+admin login flow sends; they were left unchanged.
