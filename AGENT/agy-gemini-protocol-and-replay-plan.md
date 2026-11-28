@@ -2128,3 +2128,30 @@ Found when the first real OMP request through `antigravity-direct` failed althou
 - The sub2api gateway forwards client system prompts as `systemInstruction`, so clients whose
   prompt contains a blocked sentence will see the same 429 there. Not checked in production logs.
 - Diagnosing this sent roughly 160 rejected requests from one consumer account.
+
+## Relay v0.2.x and the public OMP extension (2026-11-28)
+
+- `agynative` v0.2.0 (`386d68ae6`) makes the relay client-agnostic, so stock clients need no
+  custom logic: system prompt moved into the first user turn with agy's `<identity>` block as
+  `systemInstruction` (idempotent), bypass signature on unsigned function calls, effort read
+  from `generationConfig.thinkingConfig.thinkingLevel` (clamped to the family's tiers),
+  credential also accepted in `x-goog-api-key` (raw token or JSON `{token,projectId}`), and a
+  session key derived from project + first user text when `X-Agy-Session` is absent.
+- v0.2.1 (`e735aa863`) fixes cold start: built-in identity is the verified agy 1.5.19 pair
+  (cl 1031513713); the relay checks the small manifest JSON instead of always downloading the
+  ~235 MB agy release; a newer release is fetched only after 60 s uptime and advertised only
+  once its changelist was read from the real binary (never a mixed version/cl pair).
+  Known gap: a "no longer supported" rejection triggers no refresh in a process where no
+  install was scheduled; the next start re-checks the manifest.
+- Public extension repo: https://github.com/Chrys4lisfag/omp-agy-direct (provider `agy-direct`,
+  for official oh-my-pi >= 19.2.1). Install:
+  `irm https://raw.githubusercontent.com/Chrys4lisfag/omp-agy-direct/main/install.ps1 | iex`.
+  It pins the relay version and six SHA-256 values in `extension/relay.ts`; **every relay
+  release must be re-pinned there** (and in the fork's built-in provider if that should move:
+  it still pins v0.1.0 and does its own reshaping, which v0.2.x leaves untouched).
+- The extension reuses OMP's stock Gemini transport through the deep import
+  `@oh-my-pi/pi-ai/providers/google`; if a later OMP moves it, start the relay in the async
+  extension factory and register a fixed `baseUrl` instead.
+- Verified on official omp v19.2.1 in an isolated agent dir: install one-liner, login listing,
+  8 models, requests on gemini-3.8-flash / gemini-4-neon (incl. xhigh), usage, token refresh.
+  Not verified: a full browser login through the extension, the TUI, `install.sh`, non-Windows binaries.
