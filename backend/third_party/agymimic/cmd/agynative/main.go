@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/koval/agymimic/fingerprint"
-	I "github.com/koval/agymimic/internal"
 	"github.com/koval/agymimic/transport"
 )
 
@@ -58,6 +57,7 @@ func goVersion() string {
 }
 
 func serve(args []string) error {
+	useBuiltinIdentity()
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	listen := flags.String("listen", "127.0.0.1:0", "loopback address to listen on")
 	cacheDir := flags.String("cache-dir", "", "directory caching the agy build used to read the advertised identity")
@@ -86,22 +86,34 @@ func serve(args []string) error {
 	upstream := transport.New()
 	upstream.Proxy = http.ProxyFromEnvironment
 
-	// The advertised agy version and build changelist are read from the real
-	// release, which is downloaded once per release and takes seconds to
-	// verify even when cached. That runs in the background; meanwhile the
-	// identity saved by the previous run is advertised, or the built-in one on
-	// a first start. Without a cache directory nothing is downloaded.
+	// The advertised agy identity is the built-in one, or a newer one saved by
+	// an earlier run. A cheap manifest check then looks for a newer release;
+	// only then, after installDelay, is the release downloaded to read its
+	// changelist, and the new identity is advertised once read. Without a
+	// cache directory nothing is checked or downloaded.
 	if *cacheDir != "" {
 		saved := filepath.Join(*cacheDir, "identity.json")
 		loadIdentity(saved)
-		go fingerprint.Install(ctx, fingerprint.Options{
-			CacheDir:   *cacheDir,
-			HTTPClient: &http.Client{Transport: upstream, Timeout: 10 * time.Minute},
-			OnUpdate:   func(s *fingerprint.Snapshot) { saveIdentity(saved, s) },
-			Logger: func(format string, a ...any) {
-				fmt.Fprintf(os.Stderr, format+"\n", a...)
+		logf := func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) }
+		check := versionCheck{
+			path: saved,
+			manifestVersion: func(ctx context.Context) (string, error) {
+				return fetchManifestVersion(ctx, &http.Client{Transport: upstream}, manifestURL())
 			},
-		})
+			after: afterDelay,
+			install: func(ctx context.Context) {
+				fingerprint.Install(ctx, fingerprint.Options{
+					CacheDir:   *cacheDir,
+					HTTPClient: &http.Client{Transport: upstream, Timeout: 10 * time.Minute},
+					OnUpdate: func(s *fingerprint.Snapshot) {
+						saveIdentity(saved, savedIdentity{Version: s.Version, GoVersion: s.GoVersion, BuildCL: s.BuildCL})
+					},
+					Logger: logf,
+				})
+			},
+			logf: logf,
+		}
+		go check.run(ctx)
 	}
 
 	srv := &http.Server{
@@ -125,33 +137,4 @@ func serve(args []string) error {
 		return err
 	}
 	return nil
-}
-
-// savedIdentity is the agy build last read from a release, kept across runs.
-type savedIdentity struct {
-	Version   string `json:"version"`
-	GoVersion string `json:"goVersion"`
-	BuildCL   string `json:"buildCl"`
-}
-
-func loadIdentity(path string) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var saved savedIdentity
-	if json.Unmarshal(raw, &saved) == nil && saved.Version != "" && saved.BuildCL != "" {
-		I.SetLiveIdentity(saved.Version, saved.GoVersion, saved.BuildCL)
-	}
-}
-
-func saveIdentity(path string, s *fingerprint.Snapshot) {
-	if s.Version == "" || s.BuildCL == "" {
-		return
-	}
-	raw, _ := json.Marshal(savedIdentity{Version: s.Version, GoVersion: s.GoVersion, BuildCL: s.BuildCL})
-	staged := path + ".tmp"
-	if os.WriteFile(staged, raw, 0o600) == nil {
-		_ = os.Rename(staged, path)
-	}
 }
