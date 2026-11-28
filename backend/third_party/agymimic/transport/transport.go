@@ -54,3 +54,7 @@ func New() *http.Transport {
 func NewClient(timeout time.Duration) *http.Client {
 	return &http.Client{Transport: New(), Timeout: timeout}
 }
+
+// This file is duplicated in Chrys4lisfag/omp-agy-direct at relay/transport/
+// (the agynative relay). Apply a Go toolchain bump or any edit to both copies,
+// and keep TestClientHelloMatchesAgy identical in both.
