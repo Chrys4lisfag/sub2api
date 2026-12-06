@@ -26,13 +26,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 
 	"github.com/google/uuid"
-	api "github.com/koval/agymimic/api"
 )
 
 // injectAgyListToolsIntoBody mutates the request body JSON, adding the
@@ -337,8 +335,8 @@ func appendAssistantTurnAndUserResponse(body []byte, assistantParts []any, respo
 // resolveAgyListToolsLoop runs the discovery loop. Each iteration:
 //
 //  1. Ensure body has agy_list_tools decl (idempotent)
-//  2. Wrap in v1internal envelope
-//  3. POST non-streaming to upstream
+//  2. Send it as one agent request (envelope, ACL, stream)
+//  3. Read the stream whole
 //  4. Parse response
 //  5. If agy_list_tools detected: synthesize response, append to body, loop
 //  6. Else: return the final response bytes (caller writes to client)
@@ -349,9 +347,8 @@ func appendAssistantTurnAndUserResponse(body []byte, assistantParts []any, respo
 // give up gracefully.
 //
 // ---------------------------------------------------------------------------
-// TODO(streaming-aware-discovery, 2026-06-14): the current loop forces
-// the upstream call to be non-streaming so the response body can be
-// fully buffered + scanned. Caller (ForwardGemini) then emits the entire
+// TODO(streaming-aware-discovery, 2026-06-14): the current loop reads
+// each upstream stream whole so the response can be scanned. Caller (ForwardGemini) then emits the entire
 // response as a single SSE `data:` event via flushBufferedNativeResponse.
 // This kills token-by-token streaming and the "thinking trace" UX in
 // clients like omp. As of 2026-06-14 the loop is gated to agy_mimic
@@ -361,8 +358,7 @@ func appendAssistantTurnAndUserResponse(body []byte, assistantParts []any, respo
 // To restore agy_list_tools discovery WITHOUT losing streaming in
 // single_name (or in agy_mimic), the loop needs a redesign. Sketch:
 //
-//  1. Switch upstream call to /v1internal:streamGenerateContent
-//     (streaming) instead of /v1internal:generateContent.
+//  1. Keep the upstream stream open instead of reading it whole.
 //  2. Read SSE chunks as they arrive. Maintain a small peek buffer
 //     (~8 KiB or 3 chunks, whichever first) before flushing anything
 //     to the client.
@@ -405,8 +401,7 @@ func appendAssistantTurnAndUserResponse(body []byte, assistantParts []any, respo
 // ---------------------------------------------------------------------------
 func (s *AntigravityNativeGatewayService) resolveAgyListToolsLoop(
 	ctx context.Context,
-	cli *api.Client,
-	wireModel string,
+	generate nativeGenerateFunc,
 	body []byte,
 	toolReport toolPrepReport,
 ) ([]byte, int, error) {
@@ -418,30 +413,15 @@ func (s *AntigravityNativeGatewayService) resolveAgyListToolsLoop(
 	var lastResp []byte
 
 	for iterations <= listToolsCallBudget {
-		envelope, err := wrapNativeV1Internal(cli.ProjectID(), wireModel, body)
+		// Each round is a full agent request whose stream is read whole.
+		raw, err := generate(ctx, body)
 		if err != nil {
-			return nil, iterations, fmt.Errorf("list-tools loop: envelope: %w", err)
-		}
-		// Always non-streaming for the loop.
-		path := "/v1internal:generateContent"
-		resp, err := cli.RawRequest(ctx, path, envelope)
-		if err != nil {
-			return nil, iterations, fmt.Errorf("list-tools loop: upstream: %w", err)
-		}
-		raw, readErr := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr != nil {
-			return nil, iterations, fmt.Errorf("list-tools loop: read response: %w", readErr)
-		}
-		if resp.StatusCode != http.StatusOK {
-			// Surface upstream error to caller for normal failover.
-			return raw, iterations, &UpstreamFailoverError{
-				StatusCode:             resp.StatusCode,
-				ResponseBody:           raw,
-				ResponseHeaders:        resp.Header,
-				PassthroughVerbatim:    true,
-				RetryableOnSameAccount: false,
+			var failover *UpstreamFailoverError
+			if errors.As(err, &failover) {
+				// Surface upstream error to caller for normal failover.
+				return raw, iterations, failover
 			}
+			return nil, iterations, fmt.Errorf("list-tools loop: upstream: %w", err)
 		}
 		lastResp = raw
 		iterations++
@@ -479,16 +459,14 @@ func (s *AntigravityNativeGatewayService) resolveAgyListToolsLoop(
 			if err != nil {
 				return raw, iterations, fmt.Errorf("list-tools loop: append budget-exhausted: %w", err)
 			}
-			envelope, err = wrapNativeV1Internal(cli.ProjectID(), wireModel, body)
+			raw, err := generate(ctx, body)
 			if err != nil {
-				return nil, iterations, fmt.Errorf("list-tools loop: final envelope: %w", err)
-			}
-			resp, err := cli.RawRequest(ctx, path, envelope)
-			if err != nil {
+				var failover *UpstreamFailoverError
+				if errors.As(err, &failover) {
+					return raw, iterations, failover
+				}
 				return nil, iterations, fmt.Errorf("list-tools loop: final upstream: %w", err)
 			}
-			raw, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
 			// Final response could STILL contain agy_list_tools (model
 			// ignored the budget hint). Strip defensively.
 			return stripAgyListToolsFromResponse(raw), iterations, nil

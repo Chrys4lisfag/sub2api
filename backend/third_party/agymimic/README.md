@@ -27,7 +27,6 @@ go build ./cmd/agycli
 | `auth/` | PKCE+S256 OAuth flow, callback server on :51121, token exchange, refresh, and `loadCodeAssist`/`onboardUser` project discovery |
 | `types/` | Gemini wire-format types (`Request`, `Content`, `Part`, `Tool`, `GenerationConfig`, `ThinkingConfig`, …) |
 | `api/` | `Client` for `:generateContent` (unary), `:streamGenerateContent?alt=sse` (streaming), `:countTokens`, `:listExperiments`, `:fetchAvailableModels` |
-| `metrics/` | Optional Unleash background loop — `POST /api/client/register` + `/metrics` every 60 s, exactly like agy. Buys you back the organic-traffic signal the abuse detector looks for |
 | `cmd/agycli` | reference CLI (login / probe / chat) |
 
 ## Wire-protocol notes (matters when embedding)

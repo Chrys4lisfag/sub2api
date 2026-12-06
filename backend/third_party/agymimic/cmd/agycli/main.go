@@ -1,13 +1,15 @@
 // agycli — reference CLI for the agymimic SDK. Subcommands:
-//   login              — OAuth login, save tokens to ~/.config/agymimic/tokens.json
-//   chat <prompt...>   — send one chat turn, stream the response to stdout
-//   chat -m MODEL ...  — pick model (gemini-3-pro-high default)
-//   probe              — show what we know about the account (project, models, experiments)
+//
+//	login              — OAuth login, save tokens to ~/.config/agymimic/tokens.json
+//	chat <prompt...>   — send one chat turn, stream the response to stdout
+//	chat -m MODEL ...  — pick model (gemini-3-pro-high default)
+//	probe              — show what we know about the account (project, models, experiments)
 //
 // Usage examples:
-//   agycli login
-//   agycli chat "what is 2+2?"
-//   agycli -m claude-opus-4-6-thinking chat "explain quantum tunneling"
+//
+//	agycli login
+//	agycli chat "what is 2+2?"
+//	agycli -m claude-opus-4-6-thinking chat "explain quantum tunneling"
 package main
 
 import (
@@ -24,7 +26,6 @@ import (
 
 	"github.com/koval/agymimic/api"
 	"github.com/koval/agymimic/auth"
-	"github.com/koval/agymimic/metrics"
 	I "github.com/koval/agymimic/internal"
 	"github.com/koval/agymimic/types"
 )
@@ -35,7 +36,6 @@ func main() {
 	maxTok := flag.Int("max", 0, "max output tokens (0 = default; auto-bumped for thinking models)")
 	think := flag.Int("think", 0, "thinking budget (0 = none)")
 	tokensPath := flag.String("creds", defaultCredsPath(), "path to saved tokens.json")
-	noMetrics := flag.Bool("no-metrics", false, "skip Unleash background metrics")
 	flag.Parse()
 
 	args := flag.Args()
@@ -47,9 +47,7 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if v, err := I.RefreshAntigravityVersion(ctx); err == nil {
-		fmt.Fprintf(os.Stderr, "[agymimic] antigravity version = %s\n", v)
-	}
+	fmt.Fprintf(os.Stderr, "[agymimic] antigravity version = %s\n", I.LatestAntigravityVersion())
 
 	switch cmd {
 	case "login":
@@ -59,7 +57,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "chat: prompt required")
 			os.Exit(2)
 		}
-		mustNoErr(cmdChat(ctx, *tokensPath, *model, *tempF, *maxTok, *think, !*noMetrics, strings.Join(rest, " ")))
+		mustNoErr(cmdChat(ctx, *tokensPath, *model, *tempF, *maxTok, *think, strings.Join(rest, " ")))
 	case "probe":
 		mustNoErr(cmdProbe(ctx, *tokensPath))
 	default:
@@ -81,8 +79,7 @@ Flags:
   -t FLOAT          temperature (0 = use API default)
   -max INT          max output tokens
   -think INT        thinking budget (for *-thinking models)
-  -creds PATH       tokens file (default: ~/.config/agymimic/tokens.json)
-  -no-metrics       skip Unleash background loop`)
+  -creds PATH       tokens file (default: ~/.config/agymimic/tokens.json)`)
 }
 
 func defaultCredsPath() string {
@@ -172,20 +169,10 @@ func newClient(ctx context.Context, credsPath string) (*api.Client, *auth.Tokens
 	return api.New(t), t, nil
 }
 
-func cmdChat(ctx context.Context, credsPath, model string, temp float64, maxTok, think int, withMetrics bool, prompt string) error {
-	cli, t, err := newClient(ctx, credsPath)
+func cmdChat(ctx context.Context, credsPath, model string, temp float64, maxTok, think int, prompt string) error {
+	cli, _, err := newClient(ctx, credsPath)
 	if err != nil {
 		return err
-	}
-
-	if withMetrics {
-		m := metrics.New(metrics.Options{
-			InstanceID:   t.InstanceLabel,
-			ConnectionID: t.ConnectionID,
-		})
-		m.Start(ctx)
-		defer m.Cancel()
-		fmt.Fprintf(os.Stderr, "[agymimic] unleash mimic active  instance=%s\n", m.InstanceID())
 	}
 
 	req := types.GenerateInner{

@@ -108,6 +108,21 @@ const antigravityModels = [
   'tab_flash_lite_preview'
 ]
 
+// Antigravity Native (agy 1.5.25) roster: five level-tier families only.
+// Bare family names are gateway aliases; `<family>-<tier>` are exact upstream wire ids.
+const antigravityNativeFamilies: [string, string[]][] = [
+  ['gemini-4-neon', ['low', 'medium', 'high', 'xhigh']],
+  ['gemini-4-carbon', ['low', 'medium', 'high']],
+  ['gemini-4-hydrogen', ['low', 'medium', 'high', 'xhigh']],
+  ['claude-opus-5-5', ['low', 'medium', 'high']],
+  ['claude-sonnet-5-5', ['low', 'medium', 'high']]
+]
+
+const antigravityNativeModels = antigravityNativeFamilies.flatMap(([family, tiers]) => [
+  family,
+  ...tiers.map((tier) => `${family}-${tier}`)
+])
+
 // 智谱 GLM
 const zhipuModels = [
   'glm-4', 'glm-4v', 'glm-4-plus', 'glm-4-0520',
@@ -257,6 +272,7 @@ const allModelsList: string[] = Array.from(new Set([
   ...claudeModels,
   ...geminiModels,
   ...antigravityModels,
+  ...antigravityNativeModels,
   ...zhipuModels,
   ...qwenModels,
   ...deepseekModels,
@@ -386,6 +402,16 @@ const antigravityPresetMappings = [
   { label: 'Opus 4.8', from: 'claude-opus-4-8', to: 'claude-opus-4-8', color: 'bg-pink-100 text-pink-700 hover:bg-pink-200 dark:bg-pink-900/30 dark:text-pink-400' }
 ]
 
+// Antigravity Native 预设映射：仅五个家族别名透传
+const antigravityNativePresetMappings = antigravityNativeFamilies.map(([family]) => ({
+  label: `${family}透传`,
+  from: family,
+  to: family,
+  color: family.startsWith('claude-')
+    ? 'bg-pink-100 text-pink-700 hover:bg-pink-200 dark:bg-pink-900/30 dark:text-pink-400'
+    : 'bg-lime-100 text-lime-700 hover:bg-lime-200 dark:bg-lime-900/30 dark:text-lime-400'
+}))
+
 // Bedrock 预设映射（与后端 DefaultBedrockModelMapping 保持一致）
 const bedrockPresetMappings = [
   { label: 'Fable 5', from: 'claude-fable-5', to: 'anthropic.claude-fable-5', color: 'bg-rose-100 text-rose-700 hover:bg-rose-200 dark:bg-rose-900/30 dark:text-rose-400' },
@@ -400,23 +426,27 @@ const bedrockPresetMappings = [
 ]
 
 // Antigravity 默认映射（从后端 API 获取，与 constants.go 保持一致）
-// 使用 fetchAntigravityDefaultMappings() 异步获取
+// 使用 fetchAntigravityDefaultMappings(platform) 异步获取；antigravity_native 取原生名单
 import { getAntigravityDefaultModelMapping } from '@/api/admin/accounts'
 
-let _antigravityDefaultMappingsCache: { from: string; to: string }[] | null = null
+const _antigravityDefaultMappingsCache = new Map<string, { from: string; to: string }[]>()
 
-export async function fetchAntigravityDefaultMappings(): Promise<{ from: string; to: string }[]> {
-  if (_antigravityDefaultMappingsCache !== null) {
-    return _antigravityDefaultMappingsCache
+export async function fetchAntigravityDefaultMappings(platform = 'antigravity'): Promise<{ from: string; to: string }[]> {
+  const key = platform === 'antigravity_native' ? platform : 'antigravity'
+  const cached = _antigravityDefaultMappingsCache.get(key)
+  if (cached) {
+    return cached
   }
+  let mappings: { from: string; to: string }[]
   try {
-    const mapping = await getAntigravityDefaultModelMapping()
-    _antigravityDefaultMappingsCache = Object.entries(mapping).map(([from, to]) => ({ from, to }))
+    const mapping = await getAntigravityDefaultModelMapping(key)
+    mappings = Object.entries(mapping).map(([from, to]) => ({ from, to }))
   } catch (e) {
     console.warn('[fetchAntigravityDefaultMappings] API failed, using empty fallback', e)
-    _antigravityDefaultMappingsCache = []
+    mappings = []
   }
-  return _antigravityDefaultMappingsCache
+  _antigravityDefaultMappingsCache.set(key, mappings)
+  return mappings
 }
 
 // =====================
@@ -444,8 +474,8 @@ export function getModelsByPlatform(platform: string): string[] {
     case 'anthropic':
     case 'claude': return claudeModels
     case 'gemini': return geminiModels
-    case 'antigravity':
-    case 'antigravity_native': return antigravityModels
+    case 'antigravity': return antigravityModels
+    case 'antigravity_native': return antigravityNativeModels
     case 'zhipu': return zhipuModels
     case 'qwen': return qwenModels
     case 'deepseek': return deepseekModels
@@ -471,7 +501,8 @@ export function getPresetMappingsByPlatform(platform: string) {
   if (platform === 'openai') return openaiPresetMappings
   if (platform === 'gemini') return geminiPresetMappings
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
-  if (platform === 'antigravity' || platform === 'antigravity_native') return antigravityPresetMappings
+  if (platform === 'antigravity') return antigravityPresetMappings
+  if (platform === 'antigravity_native') return antigravityNativePresetMappings
   if (platform === 'bedrock') return bedrockPresetMappings
   return anthropicPresetMappings
 }

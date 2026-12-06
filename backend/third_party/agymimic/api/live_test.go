@@ -17,7 +17,6 @@ import (
 
 	"github.com/koval/agymimic/api"
 	"github.com/koval/agymimic/auth"
-	I "github.com/koval/agymimic/internal"
 	"github.com/koval/agymimic/types"
 )
 
@@ -52,7 +51,6 @@ func loadLive(t *testing.T) *api.Client {
 		tokens.ProjectID = pid
 		tokens.TierID = tier
 	}
-	_, _ = I.RefreshAntigravityVersion(ctx)
 	return api.New(&tokens)
 }
 

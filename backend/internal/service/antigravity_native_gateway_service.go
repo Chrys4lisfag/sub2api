@@ -1,18 +1,13 @@
 // AntigravityNativeGatewayService routes inference traffic for
-// PlatformAntigravityNative accounts through github.com/koval/agymimic.
+// PlatformAntigravityNative accounts the way real agy.exe 1.5.25 does (see
+// antigravity_native_agent.go): agy's start-up calls once per account, the
+// `requestType: agent` envelope, writeTrajectoryAcls per trajectory and
+// v1internal:streamGenerateContent only, through github.com/koval/agymimic
+// with each account's own proxy and agy's transport.
 //
-// V1 scope:
-//   - ForwardGemini: full passthrough of v1internal:streamGenerateContent
-//     and v1internal:generateContent through agymimic's API client.
-//     Honors per-account proxy (account.ProxyID).
-//   - Forward (Claude): NOT implemented in V1. Returns 400 with a clear
-//     message asking the client to route via Gemini format. The legacy
-//     antigravity backend (PlatformAntigravity) still handles Claude.
-//
-// Token refresh, deterministic identity, and the per-account Unleash mimic
-// loop are all owned by agymimic. The service-level smart-retry / rate-limit
-// logic of the legacy backend is intentionally NOT replicated here — V1
-// surfaces upstream errors verbatim so the account scheduler can decide.
+// Gemini-format requests are served by ForwardGemini, Anthropic-format
+// requests for Claude models by Forward (antigravity_native_claude.go).
+// Upstream errors are surfaced verbatim so the account scheduler can decide.
 package service
 
 import (
@@ -21,6 +16,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,15 +26,14 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/diagnosticcapture"
+	"github.com/koval/agymimic/agent"
 	"github.com/koval/agymimic/api"
 	"github.com/koval/agymimic/fingerprint"
-	"github.com/koval/agymimic/metrics"
 	"github.com/koval/agymimic/types"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -46,10 +41,6 @@ import (
 
 // AntigravityNativeGatewayService is the platform=antigravity_native gateway.
 type AntigravityNativeGatewayService struct {
-	// accountRepo enumerates native accounts at startup so the per-account
-	// Unleash metrics loop (organic-traffic mimicry) can spin up one mimic
-	// daemon per credential set. Also used by Invalidate callers that need
-	// to load a fresh credential snapshot.
 	accountRepo    AccountRepository
 	proxyRepo      ProxyRepository
 	oauthService   *AntigravityNativeOAuthService
@@ -70,17 +61,15 @@ type AntigravityNativeGatewayService struct {
 	clientCacheMu sync.RWMutex
 	clientCache   map[int64]*nativeCacheEntry
 
-	// Per-account Unleash metrics Client cache — one organic-traffic mimic
-	// loop per native credential. Populated lazily on first use; lifecycle
-	// driven by Stop() at shutdown and Invalidate() on credential change.
-	metricsCacheMu sync.Mutex
-	metricsCache   map[int64]*nativeMetricsEntry
-
 	usageCacheMu sync.Mutex
 
 	// modelAvailability remembers per-account upstream 404s for a wire
 	// model so non-entitled accounts are skipped without a round trip.
 	modelAvailability nativeModelAvailability
+
+	// agent holds the agy agent-wire state: bootstraps, catalogs and
+	// conversations.
+	agent *nativeAgent
 }
 
 type nativeCacheEntry struct {
@@ -88,18 +77,6 @@ type nativeCacheEntry struct {
 	proxyURL              string // empty = no proxy
 	credentialFingerprint [sha256.Size]byte
 	updatedAt             time.Time
-}
-
-// nativeMetricsEntry tracks one per-account Unleash mimic-loop client.
-// agy.exe POSTs /api/client/register at start, then /metrics every 60s.
-// Backend uses these signals to mark accounts as "active organic users";
-// running mimic per-account makes the native fleet look like a population
-// of real agy installations rather than a single chat-only client.
-type nativeMetricsEntry struct {
-	client     *metrics.Client
-	cancel     context.CancelFunc
-	instanceID string
-	startedAt  time.Time
 }
 
 func NewAntigravityNativeGatewayService(
@@ -118,41 +95,18 @@ func NewAntigravityNativeGatewayService(
 		chatHistoryLog: chatHistoryLog,
 		usageCache:     usageCache,
 		clientCache:    map[int64]*nativeCacheEntry{},
-		metricsCache:   map[int64]*nativeMetricsEntry{},
+		agent:          newNativeAgent(),
 	}
 }
 
-// Invalidate drops cached client for the given account ID. Call after
-// credentials/proxy change.
-// Invalidate drops cached client + metrics loop for the given account ID.
-// Call after credentials/proxy change so the next request rebuilds both
-// with the fresh values.
+// Invalidate drops the cached client and the agent state (bootstrap, catalog,
+// conversations) of the given account. Call after credentials/proxy change so
+// the next request rebuilds them with the fresh values.
 func (s *AntigravityNativeGatewayService) Invalidate(accountID int64) {
 	s.clientCacheMu.Lock()
 	delete(s.clientCache, accountID)
 	s.clientCacheMu.Unlock()
-
-	s.metricsCacheMu.Lock()
-	if m, ok := s.metricsCache[accountID]; ok {
-		if m.cancel != nil {
-			m.cancel()
-		}
-		delete(s.metricsCache, accountID)
-	}
-	s.metricsCacheMu.Unlock()
-}
-
-// Stop tears down every per-account metrics mimic loop. Call at process
-// shutdown so background HTTP requests don't outlive the parent context.
-func (s *AntigravityNativeGatewayService) Stop() {
-	s.metricsCacheMu.Lock()
-	for id, m := range s.metricsCache {
-		if m.cancel != nil {
-			m.cancel()
-		}
-		delete(s.metricsCache, id)
-	}
-	s.metricsCacheMu.Unlock()
+	s.agent.reset(accountID)
 }
 
 // resolveMcpDiscoveryMode returns the GLOBAL MCP discovery mode for
@@ -216,56 +170,10 @@ func (s *AntigravityNativeGatewayService) resolveMcpAggregatorName(ctx context.C
 	return defaultMcpAggregatorName
 }
 
-// ensureMetricsLoop spins up (or returns existing) the Unleash mimic-loop
-// goroutine for one account. Idempotent: re-entry returns the cached
-// client unless Invalidate cleared it. Failures are non-fatal — V1 keeps
-// serving inference even if the organic-traffic mimic can't bind.
-func (s *AntigravityNativeGatewayService) ensureMetricsLoop(ctx context.Context, account *Account, proxyURL string) {
-	if account == nil {
-		return
-	}
-	s.metricsCacheMu.Lock()
-	if _, ok := s.metricsCache[account.ID]; ok {
-		s.metricsCacheMu.Unlock()
-		return
-	}
-	tokens := TokensFromCredentials(account.Credentials)
-	if tokens == nil || tokens.InstallationID == "" || tokens.InstanceLabel == "" || tokens.ConnectionID == "" {
-		// Identity fields not yet populated (e.g. just-imported legacy creds).
-		// Skip; next refresh will fill them in and trigger another attempt.
-		s.metricsCacheMu.Unlock()
-		return
-	}
-	httpc, err := agynative.NewProxyHTTPClient(proxyURL, 30*time.Second)
-	if err != nil {
-		s.metricsCacheMu.Unlock()
-		return
-	}
-	client := metrics.New(metrics.Options{
-		HTTPClient:   httpc,
-		InstanceID:   tokens.InstanceLabel,
-		ConnectionID: tokens.ConnectionID,
-	})
-	loopCtx, cancel := context.WithCancel(context.Background())
-	s.metricsCache[account.ID] = &nativeMetricsEntry{
-		client:     client,
-		cancel:     cancel,
-		instanceID: tokens.InstanceLabel,
-		startedAt:  time.Now().UTC(),
-	}
-	s.metricsCacheMu.Unlock()
-	go func() {
-		// Start runs the register + 60s features/metrics loop until ctx is done.
-		client.Start(loopCtx)
-	}()
-}
-
-// IsModelSupported asks the legacy wire-model resolver whether a model name
-// is plausibly routable. Cheap pre-check used by the scheduler.
+// IsModelSupported reports whether a model name is one antigravity_native
+// serves: a current family name or one of its tiers.
 func (s *AntigravityNativeGatewayService) IsModelSupported(requestedModel string) bool {
-	return strings.HasPrefix(requestedModel, "gemini-") ||
-		strings.HasPrefix(requestedModel, "claude-") ||
-		strings.HasPrefix(requestedModel, "gpt-")
+	return agynative.IsServed(requestedModel)
 }
 
 // resolveProxyURL returns the proxy URL string for an account, or "" if none.
@@ -291,29 +199,35 @@ func nativeCredentialFingerprint(credentials map[string]any) ([sha256.Size]byte,
 // getClient returns a cached or freshly-built agymimic Client for an account.
 // Rebuilds if the proxy URL or credentials changed since last build.
 func (s *AntigravityNativeGatewayService) getClient(ctx context.Context, account *Account) (*api.Client, error) {
+	cli, _, err := s.clientFor(ctx, account)
+	return cli, err
+}
+
+// clientFor is getClient that also returns the account's proxy URL.
+func (s *AntigravityNativeGatewayService) clientFor(ctx context.Context, account *Account) (*api.Client, string, error) {
 	if account == nil {
-		return nil, fmt.Errorf("native: nil account")
+		return nil, "", fmt.Errorf("native: nil account")
 	}
 	proxyURL := s.resolveProxyURL(ctx, account)
 	credentialFingerprint, err := nativeCredentialFingerprint(account.Credentials)
 	if err != nil {
-		return nil, fmt.Errorf("native: fingerprint credentials: %w", err)
+		return nil, "", fmt.Errorf("native: fingerprint credentials: %w", err)
 	}
 
 	s.clientCacheMu.RLock()
 	entry, ok := s.clientCache[account.ID]
 	s.clientCacheMu.RUnlock()
 	if ok && entry.proxyURL == proxyURL && entry.credentialFingerprint == credentialFingerprint {
-		return entry.client, nil
+		return entry.client, proxyURL, nil
 	}
 
 	tokens := TokensFromCredentials(account.Credentials)
 	if tokens.AccessToken == "" && tokens.RefreshToken == "" {
-		return nil, fmt.Errorf("native: account %d has no credentials", account.ID)
+		return nil, "", fmt.Errorf("native: account %d has no credentials", account.ID)
 	}
 	cli, err := agynative.NewAPIClient(tokens, proxyURL, 0)
 	if err != nil {
-		return nil, fmt.Errorf("native: build client: %w", err)
+		return nil, "", fmt.Errorf("native: build client: %w", err)
 	}
 
 	s.clientCacheMu.Lock()
@@ -324,7 +238,66 @@ func (s *AntigravityNativeGatewayService) getClient(ctx context.Context, account
 		updatedAt:             time.Now(),
 	}
 	s.clientCacheMu.Unlock()
-	return cli, nil
+	return cli, proxyURL, nil
+}
+
+// nativeModelNotServedMessage is the local 404 text for a model this platform
+// does not serve.
+func nativeModelNotServedMessage(model string) string {
+	return fmt.Sprintf("model %q is not served by antigravity_native; available models: %s (exact tiers: <model>-low|-medium|-high, xhigh for gemini-4-neon and gemini-4-hydrogen)",
+		model, strings.Join(agynative.FamilyNames(), ", "))
+}
+
+// prepareNativeGeneration bootstraps the account on first use and picks the
+// SKU sent for wireModel. A non-nil error ends the attempt: the caller went
+// away, or the account's catalog shows it cannot serve the model (remembered,
+// so the account is skipped for this model until the entry expires).
+func (s *AntigravityNativeGatewayService) prepareNativeGeneration(
+	ctx context.Context,
+	account *Account,
+	cli *api.Client,
+	proxyURL, wireModel string,
+	anthropicShape bool,
+) (*nativeAccount, *agent.SKU, error) {
+	acct, err := s.agent.prepare(ctx, account, cli, proxyURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	sku, offered := nativeSKU(acct.catalog, wireModel)
+	if !offered {
+		s.modelAvailability.markUnavailable(account.ID, wireModel, time.Now())
+		slog.InfoContext(ctx, "native: account catalog does not offer the model",
+			slog.Int64("account_id", account.ID),
+			slog.String("wire_model", wireModel))
+		return nil, nil, nativeModelUnavailableError(wireModel, anthropicShape)
+	}
+	return acct, sku, nil
+}
+
+// nativeGenerate sends one generation and returns the stream read whole, as
+// a non-streaming v1internal answer. A non-200 answer comes back as an
+// *UpstreamFailoverError carrying the upstream body.
+type nativeGenerateFunc func(ctx context.Context, body []byte) ([]byte, error)
+
+func (s *AntigravityNativeGatewayService) nativeGenerator(cli *api.Client, acct *nativeAccount, sku *agent.SKU, convKey string) nativeGenerateFunc {
+	return func(ctx context.Context, body []byte) ([]byte, error) {
+		resp, _, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			return raw, &UpstreamFailoverError{
+				StatusCode:             resp.StatusCode,
+				ResponseBody:           raw,
+				ResponseHeaders:        resp.Header,
+				PassthroughVerbatim:    true,
+				RetryableOnSameAccount: false,
+			}
+		}
+		return readNativeStream(resp)
+	}
 }
 
 // ForwardGemini handles Gemini-format requests (the native happy path).
@@ -340,12 +313,37 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	stream bool,
 	body []byte,
 	isStickySession bool,
+	opts ...NativeForwardOption,
 ) (*ForwardResult, error) {
 	if account == nil {
 		return nil, fmt.Errorf("native gemini: nil account")
 	}
 	if account.Platform != domain.PlatformAntigravityNative {
 		return nil, fmt.Errorf("native gemini: wrong platform %q", account.Platform)
+	}
+	forwardOpts := applyNativeForwardOptions(opts)
+
+	// Resolve the wire model before anything account-specific: only agy's
+	// current families are served, and a removed or unknown model gets a
+	// local 404 without contacting upstream. The account's mapping may alias
+	// a custom name to a served model; the body's thinking level picks the
+	// tier of a family name.
+	publicModel := originalModel
+	if mapped := mapAntigravityModel(account, originalModel); mapped != "" {
+		publicModel = mapped
+	}
+	wireModel, served := agynative.ResolveModel(publicModel, nativeGeminiBodyEffort(body))
+	if !served {
+		slog.WarnContext(ctx, "native: model not served",
+			slog.Int64("account_id", account.ID),
+			slog.String("model", originalModel),
+			slog.String("mapped_model", publicModel))
+		return nil, writeGeminiProtocolError(c, http.StatusNotFound, "NOT_FOUND", nativeModelNotServedMessage(originalModel))
+	}
+
+	// Skip an account upstream already said cannot see this model.
+	if s.modelAvailability.isUnavailable(account.ID, wireModel, time.Now()) {
+		return nil, nativeModelUnavailableError(wireModel, false)
 	}
 
 	// Proactive re-auth check — skip accounts the dashboard's USAGE
@@ -406,7 +404,7 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 		}
 	}
 
-	cli, err := s.getClient(ctx, account)
+	cli, proxyURL, err := s.clientFor(ctx, account)
 	if err != nil {
 		// Pre-2026-06-18: returned the raw error here. The gateway
 		// handler's failover loop only engages on *UpstreamFailoverError,
@@ -429,31 +427,11 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 		return nil, uErr
 	}
 
-	// Best-effort: ensure the per-account Unleash organic-traffic mimic
-	// loop is running. Idempotent — subsequent calls are no-ops.
-	s.ensureMetricsLoop(ctx, account, s.resolveProxyURL(ctx, account))
-
-	// Wire-level model name. ResolveWireFromBody honors slider thinkingLevel
-	// for virtual suffixless Gemini aliases, while exact suffixed IDs stay
-	// pinned to their requested tier.
-	wireModel := antigravity.ResolveWireFromBody(originalModel, body)
-	if wireModel == "" {
-		wireModel = originalModel
-	}
-	if antigravity.IsNumericBudgetVirtualAlias(originalModel) {
-		// The public base name is virtual. Convert its UI-level directive to
-		// the exact numeric tier shape observed from real AGY before any
-		// preprocessing or v1internal wrapping.
-		body = antigravity.NormalizeNumericBudgetTierBody(body, wireModel)
-	} else if antigravity.IsLevelTierVirtualAlias(originalModel) {
-		// Level-tier aliases (gemini-4-neon, …) resolve the same way, but
-		// their exact tiers carry thinkingLevel rather than a numeric budget.
-		body = antigravity.NormalizeLevelTierBody(body, wireModel)
-	}
-
-	// Skip an account upstream already said cannot see this model.
-	if s.modelAvailability.isUnavailable(account.ID, wireModel, time.Now()) {
-		return nil, nativeModelUnavailableError(wireModel, false)
+	// Like agy: the account's start-up calls run before its first
+	// generation, and its catalog decides whether it serves the model.
+	acct, sku, err := s.prepareNativeGeneration(ctx, account, cli, proxyURL, wireModel, false)
+	if err != nil {
+		return nil, err
 	}
 
 	// Run the tool-list preprocessing pipeline (schema normalize +
@@ -473,7 +451,7 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	// catalog text, the call_mcp_tool aggregator declaration and the
 	// agy_list_tools discovery tool are all sub2api inventions layered on
 	// top of Gemini requests. Non-Gemini families served by the same
-	// cloudcode-pa endpoint (Claude 4.6, GPT-OSS) must NOT receive them:
+	// cloudcode-pa endpoint (Claude) must NOT receive them:
 	// real agy.exe sends those models a plain request whose only tools are
 	// the caller's own declarations. Disabling the aggregator here keeps
 	// SDK-shape normalization and JSON-Schema conversion (both required
@@ -487,6 +465,19 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	if err != nil {
 		return nil, fmt.Errorf("native gemini: tool preprocess: %w", err)
 	}
+
+	// Reject the one client-side shape upstream always refuses, before burning
+	// an account on it: a conversation ending in a model turn that is not a
+	// tool result. See native_request_shape.go for the probe matrix.
+	if endsWithModelTurn, shape := geminiRequestEndsWithModelTurn(body); endsWithModelTurn {
+		slog.WarnContext(ctx, "native: rejecting request ending with a model turn",
+			slog.Int64("account_id", account.ID),
+			slog.String("model", originalModel),
+			slog.String("wire_model", wireModel),
+			slog.String("last_turn", shape))
+		return nil, writeGeminiProtocolError(c, http.StatusBadRequest, "INVALID_ARGUMENT", nativeTrailingModelTurnMessage)
+	}
+	convKey := acct.conversationKeyFor(forwardOpts, body)
 
 	// One-line per-request summary so any later failure can be
 	// correlated by account_id + model. Keep this at INFO so it lands
@@ -518,8 +509,8 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	//
 	// In single_name mode the model sees every mcp__<server>_<tool> tool
 	// directly in the declarations — discovery is redundant. Running the
-	// loop anyway would force every request through a buffered non-
-	// streaming upstream call (the loop uses /v1internal:generateContent)
+	// loop anyway would force every request through a buffered upstream
+	// call (the loop reads each stream whole)
 	// + a single-event SSE flush, killing token-by-token streaming for
 	// the client. We saw this break omp's "thinking stream" UX even on
 	// requests where the model never called agy_list_tools.
@@ -531,7 +522,7 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	// the model's call, synthesizes a functionResponse, and re-issues.
 	if toolCallMode == ToolCallModeAgyMimic && modeDeclaresListTool(discoveryMode) && toolReport.AggregatorOn && len(toolReport.McpTools) > 0 {
 		startTime := time.Now()
-		finalResp, iters, loopErr := s.resolveAgyListToolsLoop(ctx, cli, wireModel, body, toolReport)
+		finalResp, iters, loopErr := s.resolveAgyListToolsLoop(ctx, s.nativeGenerator(cli, acct, sku, convKey), body, toolReport)
 		if loopErr == nil {
 			slog.InfoContext(ctx, "native: agy_list_tools loop completed",
 				slog.Int64("account_id", account.ID),
@@ -554,47 +545,13 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 			slog.String("err", loopErr.Error()))
 	}
 
-	// Stamp the skip sentinel onto unsigned function calls. Clients lose
-	// signatures on provider/model switches, history compaction and replays,
-	// and upstream then rejects the ENTIRE request. Reproduced and fixed
-	// against a real 1.9 MB omp capture; see
-	// EnsureGeminiNativeFunctionCallSignatures for the evidence.
-	if signedBody, injected := EnsureGeminiNativeFunctionCallSignatures(body); injected > 0 {
-		body = signedBody
-		slog.InfoContext(ctx, "native: stamped skip sentinel on unsigned function calls",
-			slog.Int64("account_id", account.ID),
-			slog.String("model", originalModel),
-			slog.Int("injected", injected))
-	}
-
-	// Reject the one client-side shape upstream always refuses, before burning
-	// an account on it. Upstream reports a trailing model turn as a MISSING
-	// thought_signature whenever that turn holds an unsigned function call,
-	// which historically sent debugging in the wrong direction; see
-	// native_request_shape.go for the probe matrix.
-	if endsWithModelTurn, shape := geminiRequestEndsWithModelTurn(body); endsWithModelTurn {
-		slog.WarnContext(ctx, "native: rejecting request ending with a model turn",
-			slog.Int64("account_id", account.ID),
-			slog.String("model", originalModel),
-			slog.String("wire_model", wireModel),
-			slog.String("last_turn", shape))
-		return nil, writeGeminiProtocolError(c, http.StatusBadRequest, "INVALID_ARGUMENT", nativeTrailingModelTurnMessage)
-	}
-
-	// Wrap the now-normalized body in the v1internal envelope.
-	envelope, err := wrapNativeV1Internal(cli.ProjectID(), wireModel, body)
-	if err != nil {
-		return nil, fmt.Errorf("native gemini: envelope: %w", err)
-	}
-
-	path := "/v1internal:" + chooseGeminiAction(action, stream)
-	if stream {
-		path += "?alt=sse"
-	}
-
 	startTime := time.Now()
-	resp, err := cli.RawRequest(ctx, path, envelope)
+	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
 	if err != nil {
+		var reqErr *nativeRequestError
+		if errors.As(err, &reqErr) {
+			return nil, writeGeminiProtocolError(c, http.StatusBadRequest, "INVALID_ARGUMENT", reqErr.Error())
+		}
 		// Same rationale as the getClient wrap above. RawRequest's most
 		// common failure mode in practice is the agymimic client's
 		// internal token refresh returning `400 invalid_grant` — that
@@ -685,7 +642,12 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	if stream {
 		return s.streamGeminiToClient(ctx, c, account.ID, resp, startTime, originalModel, wireModel, toolReport)
 	}
-	return s.passNonStreamingGemini(ctx, c, account.ID, resp, startTime, originalModel, wireModel, action, envelope, toolReport)
+	// agy only streams; a non-streaming client gets the stream read whole.
+	raw, readErr := readNativeStream(resp)
+	if readErr != nil {
+		return nil, nativeUnreadableBodyError()
+	}
+	return s.passNonStreamingGemini(ctx, c, account.ID, raw, startTime, originalModel, wireModel, action, envelope, toolReport)
 }
 
 // Forward (Anthropic /v1/messages) lives in antigravity_native_claude.go.
@@ -758,524 +720,37 @@ func jsonEscape(s string) string {
 	return s
 }
 
-// wrapNativeV1Internal wraps a Gemini-format inner request body in the
-// checkpoint-style envelope accepted by /v1internal:streamGenerateContent.
-// Shape was verified against a May 2026 checkpoint capture; agent-mode
-// captures use different requestType, tool mode, and token defaults:
-//
-//	{
-//	  "project":     "<project_id>",
-//	  "requestId":   "checkpoint/<uuid>",   // NOT "agent-<uuid>"
-//	  "model":       "<wire_model>",        // envelope-level
-//	  "userAgent":   "antigravity",
-//	  "requestType": "checkpoint",          // this gateway profile
-//	  "request": {
-//	    "contents":       [...],
-//	    "systemInstruction": {...},
-//	    "tools":           [...],
-//	    "toolConfig":      {"functionCallingConfig":{"mode":"NONE"}},
-//	    "generationConfig":{...},
-//	    "sessionId":       "<int64-as-string-or-int>"
-//	  }
-//	}
-//
-// Returns the marshaled envelope ready for the HTTP body.
-func wrapNativeV1Internal(projectID, model string, geminiBody []byte) ([]byte, error) {
-	// Idempotent passthrough for a caller-provided full envelope. Semantic
-	// retries are the exception: keep the prebuilt envelope, but synchronize
-	// its top-level model and thinking defaults with the handler's model.
-	if len(geminiBody) > 0 && gjson.ValidBytes(geminiBody) &&
-		strings.EqualFold(gjson.GetBytes(geminiBody, "userAgent").String(), "antigravity") {
-		if gjson.GetBytes(geminiBody, "model").String() == model {
-			return geminiBody, nil
-		}
-		out, err := sjson.SetBytes(geminiBody, "model", model)
-		if err != nil {
-			return nil, fmt.Errorf("set prebuilt envelope model: %w", err)
-		}
-		thinkingConfigPath := "request.generationConfig.thinkingConfig"
-		if !gjson.GetBytes(out, thinkingConfigPath).Exists() &&
-			gjson.GetBytes(out, "request.config.thinkingConfig").Exists() {
-			thinkingConfigPath = "request.config.thinkingConfig"
-		}
-		if antigravity.IsLevelTierModel(model) {
-			// Level-tier retry: replace every stale directive with the new
-			// tier's own thinkingLevel.
-			return antigravity.NormalizeLevelTierBody(out, model), nil
-		}
-		if isGemini37FlashTier(model) {
-			// A prebuilt model change is the semantic-retry path. Synchronize it
-			// to the exact real-AGY numeric tier shape and remove stale levels.
-			for _, base := range []string{"request.generationConfig.thinkingConfig", "request.config.thinkingConfig"} {
-				for _, key := range gemini37ThinkingDirectiveKeys {
-					path := base + "." + key
-					if gjson.GetBytes(out, path).Exists() {
-						out, err = sjson.DeleteBytes(out, path)
-						if err != nil {
-							return nil, fmt.Errorf("clear prebuilt envelope thinking directive: %w", err)
-						}
-					}
-				}
-			}
-			out, err = sjson.SetBytes(out, thinkingConfigPath+".thinkingBudget", thinkingBudgetForModel(model))
-			if err != nil {
-				return nil, fmt.Errorf("set prebuilt envelope thinking budget: %w", err)
-			}
-			out, err = sjson.SetBytes(out, thinkingConfigPath+".includeThoughts", true)
-			if err != nil {
-				return nil, fmt.Errorf("set prebuilt envelope include thoughts: %w", err)
-			}
-		} else {
-			out, err = sjson.SetBytes(out, thinkingConfigPath+".thinkingBudget", thinkingBudgetForModel(model))
-			if err != nil {
-				return nil, fmt.Errorf("set prebuilt envelope thinking budget: %w", err)
-			}
-		}
-		return out, nil
-	}
-
-	inner := make(map[string]any)
-	if len(geminiBody) > 0 {
-		if !gjson.ValidBytes(geminiBody) {
-			return nil, fmt.Errorf("decode body: invalid JSON")
-		}
-		decoder := json.NewDecoder(bytes.NewReader(geminiBody))
-		decoder.UseNumber()
-		if err := decoder.Decode(&inner); err != nil {
-			return nil, fmt.Errorf("decode body: %w", err)
-		}
-	}
-	if inner == nil {
-		inner = make(map[string]any)
-	}
-	// Caller-handed double-wrap: {"request": {...}} → unwrap once.
-	if r, ok := inner["request"].(map[string]any); ok && len(inner) == 1 {
-		inner = r
-	}
-
-	// Inject sessionId on the inner request if the caller didn't supply one.
-	// agy sends a deterministic 64-bit int. We synthesize a session per
-	// envelope build; the upstream backend uses sessionId for trajectory
-	// correlation but does not validate it for cryptographic continuity.
-	if _, present := inner["sessionId"]; !present {
-		inner["sessionId"] = newSessionID()
-	}
-
-	// Inject defaults for this synthesized checkpoint profile. Caller-provided
-	// values win — we only fill gaps.
-	applyAgyDefaultsToInnerRequest(inner, model)
-
-	envelope := map[string]any{
-		"requestId":   "checkpoint/" + uuid.NewString(),
-		"model":       model,
-		"userAgent":   "antigravity",
-		"requestType": "checkpoint",
-		"request":     inner,
-	}
-	if projectID != "" {
-		envelope["project"] = projectID
-	}
-	return json.Marshal(envelope)
-}
-
-// newSessionID synthesizes a session correlator in the same shape real
-// agy emits — a base-10 int64 (sometimes negative; sign-bit set by
-// agy's hashing scheme). Per-envelope uniqueness is sufficient.
-func newSessionID() string {
-	// Take the low 63 bits of a fresh UUID as a positive int64, then flip
-	// the sign half the time so the distribution matches real agy traffic
-	// (we observed negative values like -3750763034362895579 in captures).
-	u := uuid.New()
-	hi := uint64(u[8])<<56 | uint64(u[9])<<48 | uint64(u[10])<<40 | uint64(u[11])<<32 |
-		uint64(u[12])<<24 | uint64(u[13])<<16 | uint64(u[14])<<8 | uint64(u[15])
-	signed := int64(hi)
-	return fmt.Sprintf("%d", signed)
-}
-
-// applyAgyDefaultsToInnerRequest fills in generationConfig + toolConfig
-// defaults used by this synthesized checkpoint profile. Values present in
-// `inner` are preserved — we only patch gaps so callers can override.
-//
-// Verified vs Frida capture (model=gemini-3.5-flash-low, "Medium" tier):
-//
-//	"toolConfig":      {"functionCallingConfig": {"mode": "NONE"}},
-//	"generationConfig": {
-//	  "maxOutputTokens": 16384,
-//	  "thinkingConfig":  {"includeThoughts": true, "thinkingBudget": 4000}
-//	}
-//
-// thinkingBudget scales with model tier per the fetchAvailableModels probe:
-//
-//	gemini-3-flash             → -1 (dynamic)
-//	gemini-3.7-flash-low/medium/high → 1000 / 4000 / -1
-//	gemini-3.8-flash-low/medium/high → 1000 / 4000 / -1
-//	gemini-3.5-flash-extra-low → 1000   (Low)
-//	gemini-3.5-flash-low       → 4000   (Medium)
-//	gemini-3-flash-agent       → 10000  (High)
-//	gemini-3.1-pro-low         → 1001
-//	gemini-pro-agent           → 10001  (3.1 Pro High)
-//	claude-*                   → 1024
-//	gpt-oss-120b-medium        → 8192
-func applyAgyDefaultsToInnerRequest(inner map[string]any, wireModel string) {
-	if inner == nil {
-		return
-	}
-
-	// toolConfig.functionCallingConfig.mode: agy sends "NONE" to let the
-	// model decide if a tool call is needed. Caller can override to AUTO/ANY.
-	//
-	// Claude is the exception: hash-bound agy.exe captures (2026-09-02) show
-	// NO toolConfig at all on Claude requests, and the sanitizer used for
-	// those captures preserves the `toolConfig` / `mode` keys, so the absence
-	// is real rather than redaction. Match the capture and leave it unset;
-	// the Gemini default stays as-is because it is already proven in
-	// production.
-	//
-	// The level-tier families (Gemini 4, Claude 5.5) follow the same rule:
-	// all 23 hash-bound agy.exe 1.5.18 captures (2026-11-28) carried no
-	// toolConfig, and a live probe confirmed tool calls work without one.
-	if _, present := inner["toolConfig"]; !present && !nativeIsClaudeModel(wireModel) && !antigravity.IsLevelTierModel(wireModel) {
-		inner["toolConfig"] = map[string]any{
-			"functionCallingConfig": map[string]any{
-				"mode": "NONE",
-			},
-		}
-	}
-
-	// generationConfig defaults — fill in thinkingConfig per tier.
-	gc, _ := inner["generationConfig"].(map[string]any)
-	if gc == nil {
-		gc = map[string]any{}
-		inner["generationConfig"] = gc
-	}
-	if _, present := gc["maxOutputTokens"]; !present {
-		gc["maxOutputTokens"] = defaultNativeMaxOutputTokens(wireModel)
-	} else {
-		// Clamp to the per-model upper bound. cloudcode-pa enforces
-		// hard caps that vary by wire model — exceeding them returns
-		// upstream 400 INVALID_ARGUMENT with no field detail. Verified
-		// 2026-06-14 via binary search against gemini-pro-agent:
-		// maxOutputTokens<=65535 → 200, 65536 → 400. The omp
-		// @google/genai SDK ships 65536 as its default which hits this
-		// off-by-one at the 2^16 boundary.
-		gc["maxOutputTokens"] = clampMaxOutputTokens(gc["maxOutputTokens"], wireModel)
-	}
-	tc, _ := gc["thinkingConfig"].(map[string]any)
-	if tc == nil {
-		tc = map[string]any{}
-		gc["thinkingConfig"] = tc
-	}
-	if _, present := tc["includeThoughts"]; !present {
-		tc["includeThoughts"] = true
-	}
-	if level, ok := antigravity.LevelTierThinkingLevel(wireModel); ok {
-		// Level-tier families take the tier's own thinkingLevel. An explicit
-		// caller level or budget is left alone: upstream accepts either on
-		// these models (live-probed 2026-11-28), and for Claude 5.5 there is
-		// no budget floor and no max_tokens > budget rule to protect.
-		if !hasGemini37ThinkingDirective(tc) {
-			tc["thinkingLevel"] = level
-		}
-		return
-	}
-	if nativeIsClaudeModel(wireModel) {
-		applyClaudeThinkingDefaults(gc, tc, wireModel)
-		return
-	}
-	if isGemini37FlashTier(wireModel) {
-		if hasGemini37ThinkingDirective(tc) {
-			return
-		}
-		if config, ok := inner["config"].(map[string]any); ok {
-			if configThinking, ok := config["thinkingConfig"].(map[string]any); ok && hasGemini37ThinkingDirective(configThinking) {
-				return
-			}
-		}
-		tc["thinkingBudget"] = thinkingBudgetForModel(wireModel)
-		return
-	}
-	if _, present := tc["thinkingBudget"]; !present {
-		tc["thinkingBudget"] = thinkingBudgetForModel(wireModel)
+// nativeUnreadableBodyError is the failover answer when the upstream stream
+// could not be read to its end.
+func nativeUnreadableBodyError() *UpstreamFailoverError {
+	return &UpstreamFailoverError{
+		StatusCode:             http.StatusBadGateway,
+		ResponseBody:           []byte(`{"error":{"code":502,"message":"Antigravity native upstream response body could not be read","status":"UNAVAILABLE"}}`),
+		ResponseHeaders:        http.Header{"Content-Type": []string{"application/json"}},
+		PassthroughVerbatim:    true,
+		RetryableOnSameAccount: true,
 	}
 }
 
-// nativeClaudeMinThinkingBudget is the provider's hard floor on
-// thinking.budget_tokens for Antigravity's Claude models. Probed live on
-// 2026-09-04: budgets of 128 / 256 / 512 / 1023 all return HTTP 400
-// "thinking.enabled.budget_tokens: Input should be greater than or equal to
-// 1024", while 1024 succeeds. A budget therefore cannot be scaled down to fit
-// a small maxOutputTokens — thinking is either >= 1024 or off.
-const nativeClaudeMinThinkingBudget = 1024
-
-// applyClaudeThinkingDefaults synthesizes the captured Claude thinking config
-// while respecting the caller's output-token ceiling.
-//
-// Two upstream rules bound this:
-//
-//   - `max_tokens` must be GREATER THAN `thinking.budget_tokens` (live 400 on
-//     2026-09-02 with maxOutputTokens=1024 and the captured budget of 1024).
-//   - `thinking.budget_tokens` must be >= 1024 (live 400 on 2026-09-04, see
-//     nativeClaudeMinThinkingBudget).
-//
-// Together they mean a caller whose maxOutputTokens is <= 1024 cannot have
-// thinking at all. Real agy.exe never hits this because it always sends
-// maxOutputTokens 64000.
-//
-// Policy, in order of preference:
-//
-//  1. An EXPLICIT caller thinking budget is never touched — the caller owns
-//     that decision, and if it violates an upstream rule the provider's own
-//     precise 400 is surfaced instead of being silently rewritten.
-//  2. Otherwise the captured default is injected when it fits.
-//  3. When it cannot fit, thinking is left OFF rather than silently raising
-//     the caller's explicit output ceiling. This case is reported by
-//     claudeThinkingSuppressed so callers get a WARN log and a response
-//     header instead of an invisible capability change.
-func applyClaudeThinkingDefaults(gc, tc map[string]any, wireModel string) {
-	if _, present := tc["thinkingBudget"]; present {
-		return
-	}
-	budget := thinkingBudgetForModel(wireModel)
-	if claudeThinkingCannotFit(gc, budget) {
-		tc["includeThoughts"] = false
-		tc["thinkingBudget"] = 0
-		return
-	}
-	tc["thinkingBudget"] = budget
+// isPrebuiltNativeEnvelope reports whether a client sent a ready v1internal
+// envelope (userAgent "antigravity"); it is passed through as is.
+func isPrebuiltNativeEnvelope(body []byte) bool {
+	return len(body) > 0 && gjson.ValidBytes(body) &&
+		strings.EqualFold(gjson.GetBytes(body, "userAgent").String(), "antigravity")
 }
 
-// claudeThinkingCannotFit reports whether the default budget would violate the
-// `max_tokens` > `budget_tokens` rule for the caller's ceiling.
-func claudeThinkingCannotFit(gc map[string]any, budget int) bool {
-	if budget <= 0 {
-		return false
+// syncPrebuiltNativeEnvelope returns a client-built envelope byte for byte
+// when it already names model. A semantic retry that lowered the tier gets
+// the new model and that tier's own thinkingLevel.
+func syncPrebuiltNativeEnvelope(body []byte, model string) ([]byte, error) {
+	if gjson.GetBytes(body, "model").String() == model {
+		return body, nil
 	}
-	maxOut, ok := numericConfigValue(gc["maxOutputTokens"])
-	if !ok {
-		return false
+	out, err := sjson.SetBytes(body, "model", model)
+	if err != nil {
+		return nil, fmt.Errorf("set prebuilt envelope model: %w", err)
 	}
-	return maxOut <= budget
-}
-
-// claudeThinkingSuppressed reports whether a Claude request will run WITHOUT
-// thinking purely because the caller's maxOutputTokens cannot host the
-// provider's minimum budget, and returns that ceiling for logging. It only
-// fires when the caller did not ask for thinking themselves, so an explicit
-// caller budget is never described as suppressed.
-func claudeThinkingSuppressed(inner map[string]any, wireModel string) (int, bool) {
-	if inner == nil || !nativeIsClaudeModel(wireModel) {
-		return 0, false
-	}
-	gc, _ := inner["generationConfig"].(map[string]any)
-	if gc == nil {
-		return 0, false
-	}
-	if tc, _ := gc["thinkingConfig"].(map[string]any); tc != nil {
-		if _, explicit := tc["thinkingBudget"]; explicit {
-			return 0, false
-		}
-	}
-	budget := thinkingBudgetForModel(wireModel)
-	if !claudeThinkingCannotFit(gc, budget) {
-		return 0, false
-	}
-	maxOut, _ := numericConfigValue(gc["maxOutputTokens"])
-	return maxOut, true
-}
-
-// numericConfigValue reads a JSON-decoded number in any of the shapes the
-// decoders in this package produce (json.Number via UseNumber, float64 from
-// plain Unmarshal, or a plain int from Go callers).
-func numericConfigValue(v any) (int, bool) {
-	switch x := v.(type) {
-	case json.Number:
-		n, err := x.Int64()
-		if err != nil {
-			return 0, false
-		}
-		return int(n), true
-	case float64:
-		return int(x), true
-	case int:
-		return x, true
-	case int64:
-		return int(x), true
-	}
-	return 0, false
-}
-
-func isGemini37FlashTier(model string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(model))
-	normalized = strings.TrimPrefix(normalized, "models/")
-	switch normalized {
-	case "gemini-3.7-flash-low", "gemini-3.7-flash-medium", "gemini-3.7-flash-high",
-		"gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high":
-		return true
-	default:
-		return false
-	}
-}
-
-var gemini37ThinkingDirectiveKeys = []string{"thinkingLevel", "thinking_level", "thinkingBudget", "thinking_budget"}
-
-func hasGemini37ThinkingDirective(thinkingConfig map[string]any) bool {
-	for _, key := range gemini37ThinkingDirectiveKeys {
-		if _, present := thinkingConfig[key]; present {
-			return true
-		}
-	}
-	return false
-}
-
-// thinkingBudgetForModel returns the budget agy uses for each known wire
-// model. Gemini 3.7 values are bound to successful agy.exe 1.1.13 runtime
-// captures from 2026-08-14 (SHA-256 d628...6eb2). Older values retain their
-// existing evidence dates. Unknown models fall back to -1 (dynamic).
-func thinkingBudgetForModel(wire string) int {
-	switch strings.ToLower(strings.TrimSpace(wire)) {
-	case "gemini-3-flash":
-		return -1
-	// 3.5 Flash tiers (verified 2026-05)
-	case "gemini-3.5-flash-extra-low":
-		return 1000
-	case "gemini-3.5-flash-low":
-		return 4000
-	case "gemini-3-flash-agent":
-		return 10000
-	// 3.7 Flash tiers
-	case "gemini-3.7-flash-low":
-		return 1000
-	case "gemini-3.7-flash-medium":
-		return 4000
-	case "gemini-3.7-flash-high":
-		return -1
-	// 3.8 Flash tiers (verified 2026-09-02 from real agy.exe 1.1.24,
-	// SHA-256 7585871b...880c95: hash-bound stream captures plus the
-	// provider's own fetchAvailableModels metadata)
-	case "gemini-3.8-flash-low":
-		return 1000
-	case "gemini-3.8-flash-medium":
-		return 4000
-	case "gemini-3.8-flash-high":
-		return -1
-	// 3.6 Flash tiers (verified 2026-07-21 via fetchAvailableModels probe)
-	case "gemini-3.6-flash-low":
-		return 1000
-	case "gemini-3.6-flash-medium":
-		return 4000
-	case "gemini-3.6-flash-high":
-		return 10000
-	case "gemini-3.6-flash-tiered", "gemini-3.6-flash":
-		return -1
-	// 3.1 Pro tiers
-	case "gemini-3.1-pro-low":
-		return 1001
-	case "gemini-pro-agent":
-		return 10001
-	// Flash-lite + image variants (no dedicated thinking budget)
-	case "gemini-3.1-flash-lite", "gemini-3.1-flash-image", "gemini-3.1-flash-image-preview":
-		return -1
-	// Claude 4.6 family — Google exposes as thinking with 1024 budget
-	case "claude-sonnet-4-6", "claude-opus-4-6-thinking":
-		return 1024
-	case "gpt-oss-120b-medium":
-		return 8192
-	}
-	return -1
-}
-
-// maxOutputTokensCapForModel returns the per-model upper bound on the
-// outbound generationConfig.maxOutputTokens. cloudcode-pa enforces
-// these strictly — exceeding returns 400 INVALID_ARGUMENT with no
-// field detail in the streaming endpoint. Verified caps:
-//
-//	gemini-pro-agent (3.1 Pro High) — 65535 (off-by-one at 2^16)
-//	gemini-3.1-pro-low              — 65535 (assumed same; clamp safe)
-//	gemini-3-flash-agent (Flash High) — 65536 accepted (no clamp needed)
-//	gemini-3.5-flash-low / extra-low  — 65536 accepted
-//
-// Conservative default: 65535 for any non-flash wire model.
-func maxOutputTokensCapForModel(wire string) int {
-	w := strings.ToLower(strings.TrimSpace(wire))
-	// Level-tier families (Gemini 4, Claude 5.5): the value real agy.exe
-	// 1.5.18 sends, which is also what fetchAvailableModels reports. For
-	// Claude 5.5 it is a hard limit — 128001 returns 400 "max_tokens: 128001
-	// > 128000" (live-probed 2026-11-28).
-	if limit, ok := antigravity.LevelTierMaxOutputTokens(w); ok {
-		return limit
-	}
-	// Claude on Antigravity: real agy.exe 1.1.24 emits exactly 64000 for
-	// both claude-sonnet-4-6 and claude-opus-4-6-thinking (hash-bound
-	// captures, 2026-09-02). Treat that as the ceiling rather than the
-	// Gemini 16-bit boundary.
-	if nativeIsClaudeModel(w) {
-		return nativeClaudeMaxOutputTokens
-	}
-	if strings.Contains(w, "flash") {
-		return 65536
-	}
-	// Pro tier + unknown future models — clamp to 16-bit-1 boundary.
-	return 65535
-}
-
-// nativeClaudeMaxOutputTokens is the generationConfig.maxOutputTokens real
-// agy.exe sends for Antigravity's Claude 4.6 models.
-const nativeClaudeMaxOutputTokens = 64000
-
-// defaultNativeMaxOutputTokens returns the value to synthesize when the
-// caller supplied no maxOutputTokens. Gemini keeps the historical 16384
-// checkpoint-profile default; Claude uses the captured agy.exe value.
-func defaultNativeMaxOutputTokens(wireModel string) int {
-	// Level-tier families: real agy always sends the family maximum.
-	if limit, ok := antigravity.LevelTierMaxOutputTokens(wireModel); ok {
-		return limit
-	}
-	if nativeIsClaudeModel(wireModel) {
-		return nativeClaudeMaxOutputTokens
-	}
-	return 16384
-}
-
-// clampMaxOutputTokens normalizes the user-supplied maxOutputTokens
-// against the per-model cap. Accepts float64 (json.Unmarshal default),
-// int, int64, or json.Number; preserves type-shape on return for
-// downstream marshaling. Unknown / non-numeric inputs return as-is
-// (defensive).
-func clampMaxOutputTokens(v any, wireModel string) any {
-	cap := maxOutputTokensCapForModel(wireModel)
-	asInt := -1
-	switch x := v.(type) {
-	case float64:
-		asInt = int(x)
-	case int:
-		asInt = x
-	case int64:
-		asInt = int(x)
-	case json.Number:
-		n, err := x.Int64()
-		if err == nil {
-			asInt = int(n)
-		}
-	}
-	if asInt <= 0 || asInt <= cap {
-		return v
-	}
-	// Preserve float64 vs int shape so json.Marshal output stays
-	// stable across paths.
-	if _, isFloat := v.(float64); isFloat {
-		return float64(cap)
-	}
-	return cap
-}
-
-func chooseGeminiAction(action string, stream bool) string {
-	if action != "" {
-		return action
-	}
-	if stream {
-		return "streamGenerateContent"
-	}
-	return "generateContent"
+	return antigravity.NormalizeLevelTierBody(out, model), nil
 }
 
 // streamGeminiToClient pipes the upstream SSE body to the gin client and
@@ -1812,22 +1287,12 @@ func (s *AntigravityNativeGatewayService) passNonStreamingGemini(
 	ctx context.Context,
 	c *gin.Context,
 	accountID int64,
-	resp *http.Response,
+	raw []byte,
 	startTime time.Time,
 	originalModel, wireModel, action string,
 	outboundRequest []byte,
 	toolReport toolPrepReport,
 ) (*ForwardResult, error) {
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, &UpstreamFailoverError{
-			StatusCode:             http.StatusBadGateway,
-			ResponseBody:           []byte(`{"error":{"code":502,"message":"Antigravity native upstream response body could not be read","status":"UNAVAILABLE"}}`),
-			ResponseHeaders:        http.Header{"Content-Type": []string{"application/json"}},
-			PassthroughVerbatim:    true,
-			RetryableOnSameAccount: true,
-		}
-	}
 	// Standard Gemini SDKs read `candidates` / `usageMetadata` at the top
 	// level. The agymimic upstream wraps them inside a `response` field;
 	// unwrap before forwarding so non-streaming clients also see the
@@ -1908,7 +1373,7 @@ func (s *AntigravityNativeGatewayService) passNonStreamingGemini(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             http.StatusTooManyRequests,
 			ResponseBody:           out,
-			ResponseHeaders:        resp.Header,
+			ResponseHeaders:        http.Header{"Content-Type": []string{"application/json"}},
 			PassthroughVerbatim:    true,
 			RetryableOnSameAccount: false,
 		}
@@ -1926,7 +1391,7 @@ func (s *AntigravityNativeGatewayService) passNonStreamingGemini(
 		return nil, &UpstreamFailoverError{
 			StatusCode:             http.StatusBadRequest,
 			ResponseBody:           out,
-			ResponseHeaders:        resp.Header,
+			ResponseHeaders:        http.Header{"Content-Type": []string{"application/json"}},
 			PassthroughVerbatim:    false,
 			RetryableOnSameAccount: true,
 		}
@@ -2466,15 +1931,15 @@ func inspectGeminiResponseForAnomalies(body []byte) (string, map[string]string) 
 // but uses agynative.NewAPIClient under the hood.
 // ────────────────────────────────────────────────────────────────────────────
 
-// FetchQuota performs the two cloudcode-pa roundtrips a dashboard usage
-// refresh needs:
-//   - /v1internal:fetchAvailableModels  → model list + per-model quota
-//   - /v1internal:loadCodeAssist        → tier + AI Credits balance
+// FetchQuota is the native-platform implementation of the dashboard
+// USAGE WINDOWS refresh. It first runs the account's agy start-up sequence
+// (once per process), then answers from agy's own calls with agy's bodies:
+//   - /v1internal:fetchAvailableModels {"project":…} → model list + per-model quota
+//   - /v1internal:loadCodeAssist {"metadata":{"ideType":"ANTIGRAVITY"}} → tier + AI Credits
 //
-// Both calls are issued via the cached agymimic api.Client (so the bearer
-// token is auto-refreshed by agymimic before each request). On a successful
-// refresh inside ensureFresh() the new tokens are persisted back to the DB
-// so subsequent dashboard polls don't trigger another redundant refresh.
+// Answers the bootstrap obtained less than a minute ago are reused instead
+// of asking again. A fresh fetchAvailableModels answer also refreshes the
+// account's catalog. Refreshed tokens are persisted back to the DB.
 //
 // Returns parsed legacy types so the downstream UsageInfo builder in
 // AntigravityQuotaFetcher can stay identical between legacy and native.
@@ -2489,42 +1954,47 @@ func (s *AntigravityNativeGatewayService) FetchQuota(
 		return nil, nil, fmt.Errorf("native quota: wrong platform %q", account.Platform)
 	}
 
-	cli, err := s.getClient(ctx, account)
+	cli, proxyURL, err := s.clientFor(ctx, account)
+	if err != nil {
+		return nil, nil, err
+	}
+	acct, err := s.agent.prepare(ctx, account, cli, proxyURL)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// 1) fetchAvailableModels — body is literally {} per agy.exe wire capture.
-	//    cli.RawRequest calls ensureFresh() internally, refreshing the
-	//    access_token via agyauth.RefreshWithClient if it's within 30 s of
-	//    expiry, then attaches the agy-style headers.
-	modelsResp, err := s.nativeRawJSON(ctx, cli, "/v1internal:fetchAvailableModels", []byte("{}"))
-	if err != nil {
-		return nil, nil, err
+	// 1) fetchAvailableModels.
+	var modelsResp []byte
+	if acct.catalog != nil && time.Since(acct.catalog.FetchedAt) < agent.Freshness {
+		modelsResp = acct.catalog.Raw
+	} else {
+		project, _ := json.Marshal(struct {
+			Project string `json:"project"`
+		}{acct.project})
+		modelsResp, err = s.nativeRawJSON(ctx, cli, "/v1internal:fetchAvailableModels", project)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cat, storeErr := s.agent.catalogs.Store(acct.key, modelsResp); storeErr == nil {
+			s.agent.indexCatalog(acct.key, cat)
+		}
 	}
 	var models antigravity.FetchAvailableModelsResponse
 	if err := json.Unmarshal(modelsResp, &models); err != nil {
 		return nil, nil, fmt.Errorf("native quota: parse fetchAvailableModels: %w", err)
 	}
 
-	// 2) loadCodeAssist — body matches agy.exe's wire (just ideType plus an
-	//    optional duetProject hint). Failure here is non-fatal: tier display
-	//    and AI Credits balance go missing but the model list still renders.
-	loadBody := map[string]any{
-		"metadata": map[string]any{"ideType": "ANTIGRAVITY"},
-	}
-	if pid := strings.TrimSpace(cli.ProjectID()); pid != "" {
-		if md, ok := loadBody["metadata"].(map[string]any); ok {
-			md["duetProject"] = pid
+	// 2) loadCodeAssist. Failure here is non-fatal: tier display and AI
+	//    Credits balance go missing but the model list still renders.
+	loadRaw := acct.state.FreshLoadCodeAssist()
+	if loadRaw == nil {
+		loadRaw, err = s.nativeRawJSON(ctx, cli, "/v1internal:loadCodeAssist", []byte(agent.LoadCodeAssistBody))
+		if err != nil {
+			slog.WarnContext(ctx, "native quota: loadCodeAssist failed (non-fatal)",
+				"account_id", account.ID, "error", err)
+			s.maybePersistRefreshedTokens(ctx, account, cli)
+			return &models, nil, nil
 		}
-	}
-	loadBodyBytes, _ := json.Marshal(loadBody)
-	loadRaw, err := s.nativeRawJSON(ctx, cli, "/v1internal:loadCodeAssist", loadBodyBytes)
-	if err != nil {
-		slog.WarnContext(ctx, "native quota: loadCodeAssist failed (non-fatal)",
-			"account_id", account.ID, "error", err)
-		s.maybePersistRefreshedTokens(ctx, account, cli)
-		return &models, nil, nil
 	}
 	var load antigravity.LoadCodeAssistResponse
 	if err := json.Unmarshal(loadRaw, &load); err != nil {
@@ -2770,18 +2240,10 @@ func isUpstreamRateLimitPayload(body []byte) bool {
 	return false
 }
 
-// FetchUpstreamModels returns the list of model IDs the upstream
-// (cloudcode-pa) advertises for this native account. Wraps agymimic's
-// api.Client.FetchAvailableModels which talks the v1internal:
-// fetchAvailableModels RPC. Reuses the per-account client cache built
-// during streamGenerateContent — so first sync after a native account
-// is created may pay the cache-build cost (~200 ms), subsequent syncs
-// are warm.
-//
-// Used by the admin "Sync upstream supported models" button in the
-// account edit modal. The legacy antigravity path (LegacyOAuthService)
-// can't refresh native tokens — this method is the native-specific
-// equivalent.
+// FetchUpstreamModels returns the served model names this native account's
+// fetchAvailableModels catalog offers: each current family that has at least
+// one offered tier, followed by those tiers. Used by the admin "Sync upstream
+// supported models" button in the account edit modal.
 func (s *AntigravityNativeGatewayService) FetchUpstreamModels(ctx context.Context, account *Account) ([]string, error) {
 	if account == nil {
 		return nil, fmt.Errorf("native fetch models: nil account")
@@ -2789,19 +2251,28 @@ func (s *AntigravityNativeGatewayService) FetchUpstreamModels(ctx context.Contex
 	if account.Platform != domain.PlatformAntigravityNative {
 		return nil, fmt.Errorf("native fetch models: wrong platform %q", account.Platform)
 	}
-	cli, err := s.getClient(ctx, account)
+	cli, proxyURL, err := s.clientFor(ctx, account)
 	if err != nil {
 		return nil, fmt.Errorf("native fetch models: client: %w", err)
 	}
-	models, err := cli.FetchAvailableModels(ctx)
+	acct, err := s.agent.prepare(ctx, account, cli, proxyURL)
 	if err != nil {
-		return nil, fmt.Errorf("native fetch models: upstream: %w", err)
+		return nil, fmt.Errorf("native fetch models: %w", err)
 	}
-	out := make([]string, 0, len(models))
-	for _, m := range models {
-		id := strings.TrimSpace(m.ID)
-		if id != "" {
-			out = append(out, id)
+	if acct.catalog == nil {
+		return nil, fmt.Errorf("native fetch models: upstream: fetchAvailableModels failed")
+	}
+	var out []string
+	for _, f := range agynative.Families() {
+		var offered []string
+		for _, t := range f.Tiers {
+			if acct.catalog.Offers(t.ID) != nil {
+				offered = append(offered, t.ID)
+			}
+		}
+		if len(offered) > 0 {
+			out = append(out, f.ID)
+			out = append(out, offered...)
 		}
 	}
 	return out, nil
@@ -2809,18 +2280,15 @@ func (s *AntigravityNativeGatewayService) FetchUpstreamModels(ctx context.Contex
 
 // ────────────────────────────────────────────────────────────────────────────
 // TestConnection — admin "Test Account Connection" probe for native accounts.
-// Issues a single non-streaming /v1internal:generateContent through agymimic
-// so the dialog can show actual model output instead of a black box.
+// Sends one generation exactly like a client request would go out, so the
+// dialog shows actual model output instead of a black box.
 // ────────────────────────────────────────────────────────────────────────────
 
-// TestConnection sends a minimal probe (single "." user turn + identity-patch
-// systemInstruction, maxOutputTokens=16) and returns the first candidate's
-// text. Routes entirely through agymimic so the wire fingerprint matches
-// agy.exe and the access_token is auto-refreshed.
+// TestConnection sends a minimal one-off prompt (no system prompt: agy's own
+// identity is sent) and returns the first candidate's text.
 //
 // Returns a TestConnectionResult with .Text == the model output and
-// .MappedModel == the wire model name the request actually used (after
-// public→wire translation).
+// .MappedModel == the wire model the request actually used.
 func (s *AntigravityNativeGatewayService) TestConnection(
 	ctx context.Context,
 	account *Account,
@@ -2834,8 +2302,25 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 		return nil, fmt.Errorf("native test: wrong platform %q", account.Platform)
 	}
 
-	cli, err := s.getClient(ctx, account)
+	publicModel := modelID
+	if mapped := mapAntigravityModel(account, modelID); mapped != "" {
+		publicModel = mapped
+	}
+	wireModel, served := agynative.ResolveModel(publicModel, "")
+	if !served {
+		return nil, fmt.Errorf("native test: %s", nativeModelNotServedMessage(modelID))
+	}
+
+	cli, proxyURL, err := s.clientFor(ctx, account)
 	if err != nil {
+		return nil, err
+	}
+	acct, sku, err := s.prepareNativeGeneration(ctx, account, cli, proxyURL, wireModel, false)
+	if err != nil {
+		var failover *UpstreamFailoverError
+		if errors.As(err, &failover) {
+			return &TestConnectionResult{MappedModel: wireModel, ErrorMessage: "this account's model catalog does not offer " + wireModel}, nil
+		}
 		return nil, err
 	}
 
@@ -2843,47 +2328,25 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 	if userPrompt == "" {
 		userPrompt = "ping"
 	}
-
-	wireModel := antigravity.AntigravityWireModel(modelID)
-	if wireModel == "" {
-		wireModel = modelID
-	}
-
-	// Build the Gemini inner request manually (instead of calling
-	// cli.Generate) so we can inspect the raw response body when upstream
-	// returns 403 — the validation URL the operator needs is buried in
-	// the JSON body and agymimic's parseAPIError discards it. RawRequest
-	// gives us status + body, we own the parse.
 	innerBody, _ := json.Marshal(map[string]any{
 		"contents": []any{map[string]any{
 			"role":  "user",
 			"parts": []any{map[string]any{"text": userPrompt}},
 		}},
-		"systemInstruction": map[string]any{
-			"parts": []any{map[string]any{"text": antigravity.GetDefaultIdentityPatch()}},
-		},
-		"generationConfig": map[string]any{
-			"maxOutputTokens": 256,
-		},
 	})
-	envelope, wrapErr := wrapNativeV1Internal(cli.ProjectID(), wireModel, innerBody)
-	if wrapErr != nil {
-		return nil, fmt.Errorf("native test: envelope: %w", wrapErr)
+	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, innerBody, "")
+	if err != nil {
+		return nil, fmt.Errorf("native test: request: %w", err)
 	}
-
-	resp, rawErr := cli.RawRequest(ctx, "/v1internal:generateContent", envelope)
-	if rawErr != nil {
-		return nil, fmt.Errorf("native test: request: %w", rawErr)
-	}
-	rawBody, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	s.maybePersistRefreshedTokens(ctx, account, cli)
 
 	// Non-200 paths — surface the verification URL on validation_required
 	// 403, pause the account, return a structured TestConnectionResult so
 	// the admin dialog can render a clickable link.
 	if resp.StatusCode != http.StatusOK {
-		logNativeUpstreamError(ctx, account.ID, modelID, wireModel, "generateContent", false, resp.StatusCode, resp.Header, rawBody, envelope)
+		rawBody, _ := io.ReadAll(resp.Body)
+		logNativeUpstreamError(ctx, account.ID, modelID, wireModel, "streamGenerateContent", true, resp.StatusCode, resp.Header, rawBody, envelope)
 		upstreamMsg := extractAgyErrorMessage(rawBody)
 		if resp.StatusCode == http.StatusForbidden {
 			fbType := classifyForbiddenType(string(rawBody))
@@ -2905,12 +2368,16 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 			// Generic 403 — surface the upstream message verbatim.
 			return result, fmt.Errorf("native test: %s", upstreamMsg)
 		}
+		if nativeUpstreamModelNotFound(resp.StatusCode, rawBody) {
+			s.modelAvailability.markUnavailable(account.ID, wireModel, time.Now())
+		}
 		return nil, fmt.Errorf("native test: antigravity api %d: %s", resp.StatusCode, upstreamMsg)
 	}
 
-	// Happy path — parse the body the same way agymimic.Generate does so
-	// the existing helpers (extractTextFromAgyResponse + the diagnostics
-	// log fields) work unchanged.
+	rawBody, err := readNativeStream(resp)
+	if err != nil {
+		return nil, fmt.Errorf("native test: read stream: %w", err)
+	}
 	var parsed types.Response
 	if err := json.Unmarshal(rawBody, &parsed); err != nil {
 		return nil, fmt.Errorf("native test: decode: %w", err)

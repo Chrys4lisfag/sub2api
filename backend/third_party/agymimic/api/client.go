@@ -53,7 +53,7 @@ func New(tokens *auth.Tokens, opts ...Option) *Client {
 		endpoint: I.EndpointDaily,
 		// transport.New matches agy.exe on the wire: HTTP/1.1 only and the
 		// same TLS ClientHello. Zero timeout: streaming calls are unbounded.
-		httpc: transport.NewClient(0),
+		httpc:   transport.NewClient(0),
 		version: "", // empty = use LatestAntigravityVersion() each request
 	}
 	for _, o := range opts {
@@ -62,7 +62,9 @@ func New(tokens *auth.Tokens, opts ...Option) *Client {
 	return c
 }
 
-// ensureFresh refreshes the access token if it's within 30s of expiry.
+// ensureFresh refreshes the access token if it's within 30s of expiry, through
+// the client's own HTTP client so the refresh takes the account's proxy and
+// agy transport like every other call.
 func (c *Client) ensureFresh(ctx context.Context) error {
 	c.tokensMu.RLock()
 	t := c.tokens
@@ -75,7 +77,7 @@ func (c *Client) ensureFresh(ctx context.Context) error {
 	if time.Now().Before(c.tokens.ExpiresAt.Add(-30 * time.Second)) {
 		return nil // raced
 	}
-	return auth.Refresh(ctx, c.tokens)
+	return auth.RefreshWithClient(ctx, c.tokens, c.httpc)
 }
 
 // buildRequest fills the agy.exe-style envelope around the inner request body.
@@ -259,6 +261,22 @@ func (c *Client) RawRequest(ctx context.Context, path string, body []byte) (*htt
 
 // Endpoint returns the configured cloudcode-pa base URL (no trailing slash).
 func (c *Client) Endpoint() string { return c.endpoint }
+
+// AccessToken returns a current access token, refreshing it first when it is
+// within 30 s of expiry. Use it for calls that do not go through RawRequest
+// (other hosts, other methods).
+func (c *Client) AccessToken(ctx context.Context) (string, error) {
+	if err := c.ensureFresh(ctx); err != nil {
+		return "", fmt.Errorf("refresh: %w", err)
+	}
+	c.tokensMu.RLock()
+	defer c.tokensMu.RUnlock()
+	return c.tokens.AccessToken, nil
+}
+
+// HTTPClient returns the client every request of this account goes through:
+// its proxy and agy's transport.
+func (c *Client) HTTPClient() *http.Client { return c.httpc }
 
 // ProjectID returns the cloudaicompanion project ID bound to this Client's
 // tokens. Useful when building request bodies that need to include `project`.

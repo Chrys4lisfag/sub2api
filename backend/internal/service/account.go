@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 )
 
@@ -556,10 +557,15 @@ func (a *Account) GetModelMapping() map[string]string {
 
 func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]string {
 	isAntigravity := IsAntigravityFamily(a.Platform)
+	isNative := a.Platform == domain.PlatformAntigravityNative
+	antigravityDefaults := domain.DefaultAntigravityModelMapping
+	if isNative {
+		antigravityDefaults = domain.DefaultAntigravityNativeModelMapping
+	}
 	if a.Credentials == nil {
 		// Antigravity 系（含 antigravity_native）平台使用默认映射
 		if isAntigravity {
-			return domain.DefaultAntigravityModelMapping
+			return antigravityDefaults
 		}
 		if a.Platform == domain.PlatformGrok {
 			return xai.DefaultModelMapping()
@@ -569,7 +575,7 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 	}
 	if len(rawMapping) == 0 {
 		if isAntigravity {
-			return domain.DefaultAntigravityModelMapping
+			return antigravityDefaults
 		}
 		if a.Platform == domain.PlatformGrok {
 			return xai.DefaultModelMapping()
@@ -584,7 +590,10 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 		}
 	}
 	if len(result) > 0 {
-		if isAntigravity {
+		if isNative {
+			// antigravity_native serves only agy's current families.
+			ensureAntigravityDefaultPassthroughs(result, agynative.PublicModelIDs())
+		} else if isAntigravity {
 			ensureAntigravityDefaultPassthroughs(result, []string{
 				"gemini-3-flash",
 				"gemini-3.1-pro",
@@ -615,7 +624,7 @@ func (a *Account) resolveModelMapping(rawMapping map[string]any) map[string]stri
 	}
 
 	if isAntigravity {
-		return domain.DefaultAntigravityModelMapping
+		return antigravityDefaults
 	}
 	if a.Platform == domain.PlatformGrok {
 		return xai.DefaultModelMapping()

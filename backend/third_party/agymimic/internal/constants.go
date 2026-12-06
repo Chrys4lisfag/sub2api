@@ -78,47 +78,21 @@ const (
 	PathRecordTrajectory     = "/v1internal:recordTrajectoryAnalytics"
 )
 
-// Default version baked in for the first request after a cold start, when
-// the fingerprint.Refresher hasn't yet populated the live cache. Real
-// agy.exe currently builds 1.0.10 (verified via manifest endpoint
-// 2026-06-22). Keep this aligned with the most recent observed manifest
-// so that even when the live cache is unavailable we don't advertise a
-// version Google has stopped honoring (the now-historic 1.21.9 default
-// triggered a 1.21.9 ↔ 1.0.10 oscillation when paired with the
-// versionExpiry fallback bug — see internal/version.go for the full
-// post-mortem).
-const DefaultAntigravityVersion = "1.5.18"
-
-// DefaultBuildCL is the google3 changelist stamped into the agy build named by
-// DefaultAntigravityVersion. Real agy advertises it in the User-Agent
-// ("cl=<n>"); fingerprint.Refresher replaces it with the value extracted from
-// each newly published binary. Captured from agy.exe 1.5.18
-// (sha256 a3c1da45…3221d) on 2026-11-28.
-const DefaultBuildCL = "1030252320"
+// DefaultAntigravityVersion and DefaultBuildCL are the built-in agy identity,
+// advertised until fingerprint has verified a newer release. Read from agy.exe
+// 1.5.25 (windows_amd64, sha256 c6b97f2e…e954, 281153824 bytes, 2026-12-06;
+// Go build "go1.28-20261102-RC01 cl/1012564305 +298f53e483
+// X:boringcrypto,nogolistexportnewformat", which is not sent on the wire). The
+// linux_amd64 1.5.25 build carries the same changelist. Real agy advertises
+// the changelist in its User-Agent ("cl=<n>"). Version and changelist come
+// from one release, so they are advertised only together.
+// Twin: omp-agy-direct relay/cmd/agynative/identity.go builtinVersion /
+// builtinBuildCL; keep the two in step.
+const (
+	DefaultAntigravityVersion = "1.5.25"
+	DefaultBuildCL            = "1036773067"
+)
 
 // FallbackProjectID — hardcoded last-resort project; only used if loadCodeAssist
 // AND onboardUser both fail to produce a cloudaicompanionProject for the user.
 const FallbackProjectID = "rising-fact-p41fc"
-
-// Unleash feature-flag service used for organic traffic mimicry.
-const (
-	UnleashHost         = "https://antigravity-unleash.goog"
-	UnleashAuthHeader   = "*:production.e44558998bfc35ea9584dc65858e4485fdaa5d7ef46903e0c67712d1"
-	UnleashAppName      = "codeium-language-server"
-	UnleashSDKVersion   = "unleash-client-go:4.5.0"
-	UnleashSpecVersion  = "4.3.1"
-	UnleashPlatformName = "go"
-	UnleashInterval     = 60
-)
-
-// UnleashStrategies — strategies field advertised by the SDK in /register.
-var UnleashStrategies = []string{
-	"default",
-	"applicationHostname",
-	"gradualRolloutRandom",
-	"gradualRolloutSessionId",
-	"gradualRolloutUserId",
-	"remoteAddress",
-	"userWithId",
-	"flexibleRollout",
-}

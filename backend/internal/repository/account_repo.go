@@ -1678,8 +1678,11 @@ func isSchedulerNeutralExtraKey(key string) bool {
 	return false
 }
 
+// SyncAntigravityDefaultModelMappings adds the entries of defaultMapping that
+// the non-empty model_mapping of each live account of platform lacks.
 func (r *accountRepository) SyncAntigravityDefaultModelMappings(
 	ctx context.Context,
+	platform string,
 	defaultMapping map[string]string,
 ) (*service.AntigravityDefaultModelMappingSyncResult, error) {
 	result := &service.AntigravityDefaultModelMappingSyncResult{}
@@ -1699,7 +1702,7 @@ func (r *accountRepository) SyncAntigravityDefaultModelMappings(
 		WITH candidates AS MATERIALIZED (
 			SELECT id, credentials->'model_mapping' AS model_mapping
 			FROM accounts
-			WHERE platform IN ('antigravity', 'antigravity_native')
+			WHERE platform = $2
 			  AND deleted_at IS NULL
 		),
 		eligible AS (
@@ -1747,7 +1750,7 @@ func (r *accountRepository) SyncAntigravityDefaultModelMappings(
 			COALESCE((SELECT array_agg(id ORDER BY id) FROM updated), '{}'::bigint[])
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, string(defaultsJSON))
+	rows, err := r.sql.QueryContext(ctx, query, string(defaultsJSON), platform)
 	if err != nil {
 		return nil, err
 	}
@@ -1780,7 +1783,7 @@ func (r *accountRepository) SyncAntigravityDefaultModelMappings(
 
 	if result.UpdatedAccounts > 0 {
 		payload := map[string]any{
-			"platforms":        []string{service.PlatformAntigravity, service.PlatformAntigravityNative},
+			"platforms":        []string{platform},
 			"updated_accounts": result.UpdatedAccounts,
 		}
 		if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountBulkChanged, nil, nil, payload); err != nil {

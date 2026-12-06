@@ -2748,9 +2748,9 @@ func (h *AccountHandler) BatchRefreshTier(c *gin.Context) {
 }
 
 // GetAntigravityDefaultModelMapping 获取 Antigravity 平台的默认模型映射
-// GET /api/v1/admin/accounts/antigravity/default-model-mapping
+// GET /api/v1/admin/accounts/antigravity/default-model-mapping[?platform=antigravity_native]
 func (h *AccountHandler) GetAntigravityDefaultModelMapping(c *gin.Context) {
-	response.Success(c, domain.DefaultAntigravityModelMapping)
+	response.Success(c, domain.DefaultAntigravityModelMappingFor(c.Query("platform")))
 }
 
 func (h *AccountHandler) SyncAntigravityDefaultModelMappings(c *gin.Context) {

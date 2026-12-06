@@ -167,20 +167,14 @@ func runMainServer() {
 	// current without redeploys.
 	geminicli.StartVersionAutoUpdater(bgCtx, geminicli.DefaultAutoUpdateInterval)
 
-	// Track the live agy.exe identity (CLI version + Go build string) so
-	// the antigravity_native backend's User-Agent and Unleash metrics
-	// platformVersion always match what real agy.exe currently advertises.
-	// Polls Google's auto-updater every 6h; one-shot eager refresh at
-	// startup populates the cache before the first chat request.
-	// Note: we pin platform="windows_amd64" because that manifest serves a
-	// raw .exe (debug/buildinfo can read it directly). darwin/arm64 ships
-	// as .tar.gz — same Go build string inside, but extra extraction step
-	// we don't need for fingerprinting. The User-Agent advertises this same
-	// platform (os_type=windows; arch=amd64) together with the version and
-	// build changelist read from that binary, so the three always describe
-	// one real build. Superseded downloads are pruned from CacheDir.
+	// Keep the advertised agy identity (version + build changelist in the
+	// User-Agent, always windows/amd64) on the current agy release. Install
+	// loads the last verified pair from CacheDir/identity.json, waits up to
+	// 30 s for a start-up release check, then re-checks every 3 h and when
+	// upstream answers "no longer supported" (fingerprint.ForceRefresh). A
+	// newer release is advertised only after its changelist has been read
+	// from the windows_amd64 artifact with bounded HTTP Range requests.
 	fpRefresher := fingerprint.Install(bgCtx, fingerprint.Options{
-		Platform: "windows_amd64",
 		CacheDir: filepath.Join(os.TempDir(), "sub2api-agy-fingerprint"),
 		Logger:   func(f string, a ...any) { log.Printf("[fingerprint] "+f, a...) },
 	})

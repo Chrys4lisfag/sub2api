@@ -641,12 +641,14 @@ export async function syncAntigravityDefaultModelMappings(): Promise<Antigravity
 }
 
 /**
- * Get Antigravity default model mapping from backend
+ * Get the default model mapping of an Antigravity platform from backend
+ * @param platform - 'antigravity_native' for the native roster, else the legacy mapping
  * @returns Default model mapping (from -> to)
  */
-export async function getAntigravityDefaultModelMapping(): Promise<Record<string, string>> {
+export async function getAntigravityDefaultModelMapping(platform?: string): Promise<Record<string, string>> {
   const { data } = await apiClient.get<Record<string, string>>(
-    '/admin/accounts/antigravity/default-model-mapping'
+    '/admin/accounts/antigravity/default-model-mapping',
+    { params: platform ? { platform } : undefined }
   )
   return data
 }

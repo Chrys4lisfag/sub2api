@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/koval/agymimic/agent"
+	"github.com/tidwall/gjson"
 )
 
 func issue4812RequestBody(t *testing.T, rootType string) []byte {
@@ -76,16 +78,31 @@ func TestIssue4812LegacyWirePreservesExactFunctionCallingConfig(t *testing.T) {
 	}
 }
 
-func TestIssue4812NativeWirePreservesExactFunctionCallingConfig(t *testing.T) {
+// On the agent wire the declaration survives schema cleaning unchanged, and
+// the client's toolConfig is dropped like the rest of its generation settings:
+// agy sends no toolConfig.
+func TestIssue4812NativeWireKeepsDeclarationAndDropsToolConfig(t *testing.T) {
 	processed, _, err := preprocessNativeBody(issue4812RequestBody(t, "object"), false, "", "both", "single_name")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapped, err := wrapNativeV1Internal("redacted-project", "gemini-3.6-flash-high", processed)
+	sku, _ := nativeSKU(nil, "gemini-4-neon-high")
+	req, err := agent.ParseRequest(processed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertIssue4812Envelope(t, wrapped, "gemini-3.6-flash-high")
+	wrapped, _, err := agent.BuildEnvelope("aicode-consumers", sku, req, agent.NewSessions(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	declaration := gjson.GetBytes(wrapped, "request.tools.0.functionDeclarations.0")
+	if declaration.Get("name").String() != "get_weather" || declaration.Get("parameters.type").String() != "object" ||
+		declaration.Get("parameters.properties.city.type").String() != "string" {
+		t.Fatalf("declaration changed: %s", declaration.Raw)
+	}
+	if gjson.GetBytes(wrapped, "request.toolConfig").Exists() {
+		t.Fatalf("toolConfig forwarded: %s", wrapped)
+	}
 }
 
 func TestIssue4812LegacyCollectorCapturesSuccessAndMalformed(t *testing.T) {
@@ -123,18 +140,12 @@ func TestIssue4812NativeCaptureClassifiesMalformedAndRedacts(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_AB_CAPTURE_DIR", dir)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/antigravity-native/v1beta/models/gemini-3.6-flash-high:generateContent", nil)
-	resp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
-		Body: io.NopCloser(strings.NewReader(
-			`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"private-city"}}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}}`,
-		)),
-	}
+	c.Request = httptest.NewRequest(http.MethodPost, "/antigravity-native/v1beta/models/gemini-4-neon-high:generateContent", nil)
+	raw := []byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"private-city"}}}]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}}`)
 	outbound := []byte(`{"request":{"contents":[{"parts":[{"text":"private-prompt"}]}],"accessToken":"private-token","toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["get_weather"]}}}}`)
 	result, err := (&AntigravityNativeGatewayService{}).passNonStreamingGemini(
-		c.Request.Context(), c, 39, resp, time.Now(),
-		"gemini-3.6-flash-high", "gemini-3.6-flash-high", "generateContent", outbound, toolPrepReport{},
+		c.Request.Context(), c, 39, raw, time.Now(),
+		"gemini-4-neon-high", "gemini-4-neon-high", "generateContent", outbound, toolPrepReport{},
 	)
 	if err != nil || result == nil {
 		t.Fatalf("result=%v err=%v", result, err)

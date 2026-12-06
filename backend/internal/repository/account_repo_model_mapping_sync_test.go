@@ -13,8 +13,8 @@ func TestAccountRepositorySyncAntigravityDefaultModelMappings(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = db.Close() }()
 
-	mock.ExpectQuery(`(?s)WITH candidates AS MATERIALIZED.*UPDATE accounts AS a.*jsonb_set`).
-		WithArgs(`{"gemini-a":"gemini-a","gemini-b":"wire-b"}`).
+	mock.ExpectQuery(`(?s)WITH candidates AS MATERIALIZED.*WHERE platform = \$2.*UPDATE accounts AS a.*jsonb_set`).
+		WithArgs(`{"gemini-a":"gemini-a","gemini-b":"wire-b"}`, "antigravity_native").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"scanned_accounts",
 			"eligible_accounts",
@@ -28,7 +28,7 @@ func TestAccountRepositorySyncAntigravityDefaultModelMappings(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	repo := newAccountRepositoryWithSQL(nil, db, nil)
-	result, err := repo.SyncAntigravityDefaultModelMappings(context.Background(), map[string]string{
+	result, err := repo.SyncAntigravityDefaultModelMappings(context.Background(), "antigravity_native", map[string]string{
 		"gemini-a": "gemini-a",
 		"gemini-b": "wire-b",
 	})
@@ -49,7 +49,7 @@ func TestAccountRepositorySyncAntigravityDefaultModelMappingsEmptyDefaults(t *te
 	defer func() { _ = db.Close() }()
 
 	repo := newAccountRepositoryWithSQL(nil, db, nil)
-	result, err := repo.SyncAntigravityDefaultModelMappings(context.Background(), nil)
+	result, err := repo.SyncAntigravityDefaultModelMappings(context.Background(), "antigravity", nil)
 
 	require.NoError(t, err)
 	require.Zero(t, result.ScannedAccounts)

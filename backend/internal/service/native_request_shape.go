@@ -41,6 +41,10 @@ const nativeTrailingModelTurnMessage = "request ends with a model/assistant turn
 // Gemini-shaped request body is a model turn, plus a short description of what
 // that turn carries (for logs only — never message content).
 //
+// A final turn made only of functionResponse parts is a tool result, whatever
+// role the client gave it: agy itself sends tool results as `model` turns on
+// the agent wire, and upstream answers them.
+//
 // Accepts both the bare inner request (`contents` at the root) and the wrapped
 // v1internal form (`request.contents`).
 func geminiRequestEndsWithModelTurn(body []byte) (bool, string) {
@@ -63,7 +67,25 @@ func geminiRequestEndsWithModelTurn(body []byte) (bool, string) {
 	if role != "model" && role != "assistant" {
 		return false, ""
 	}
+	if isGeminiToolResultTurn(last) {
+		return false, ""
+	}
 	return true, describeGeminiTurnParts(last)
+}
+
+// isGeminiToolResultTurn reports whether every part of a turn is a
+// functionResponse.
+func isGeminiToolResultTurn(turn gjson.Result) bool {
+	parts := turn.Get("parts").Array()
+	if len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		if !part.Get("functionResponse").Exists() {
+			return false
+		}
+	}
+	return true
 }
 
 // describeGeminiTurnParts summarizes the part kinds in a turn. Only structural

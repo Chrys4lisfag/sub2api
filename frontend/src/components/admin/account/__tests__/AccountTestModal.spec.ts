@@ -126,7 +126,18 @@ describe('AccountTestModal', () => {
     vi.restoreAllMocks()
   })
 
-  it('Antigravity Native 测试模型选择器显示 Gemini 3.7, 3.6 和 3.1 Flash Lite', async () => {
+  it('Antigravity Native 测试模型选择器只显示五个家族及其档位并默认选中 gemini-4-neon', async () => {
+    getAvailableModels.mockResolvedValueOnce([
+      { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash' },
+      { id: 'claude-sonnet-5-5-high', display_name: 'Claude Sonnet 5.5 High' },
+      { id: 'gemini-4-argon', display_name: 'Gemini 4 Argon' },
+      { id: 'gpt-oss-120b-medium', display_name: 'GPT OSS 120B' },
+      { id: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen XHigh' },
+      { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
+      { id: 'gemini-4-carbon', display_name: 'Gemini 4 Carbon' },
+      { id: 'gemini-4-neon-low', display_name: 'Gemini 4 Neon Low' },
+      { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' }
+    ])
     const wrapper = mountModal({
       id: 43,
       name: 'Antigravity Native',
@@ -138,20 +149,14 @@ describe('AccountTestModal', () => {
     await flushPromises()
 
     const modelIDs = wrapper.findAll('[data-model-id]').map((node) => node.attributes('data-model-id'))
-    expect(modelIDs).toEqual(expect.arrayContaining([
-      'gemini-3.7-flash',
-      'gemini-3.8-flash',
-      'gemini-3.6-flash',
-      'gemini-3.6-flash-high',
-      'gemini-3.6-flash-medium',
-      'gemini-3.6-flash-low',
-      'gemini-3.1-flash-lite'
-    ]))
-    expect(modelIDs).not.toContain('gemini-3.7-flash-high')
-    expect(modelIDs).not.toContain('gemini-3.7-flash-medium')
-    expect(modelIDs).not.toContain('gemini-3.7-flash-low')
-    expect(modelIDs).not.toContain('gemini-3.8-flash-high')
-    expect(modelIDs).not.toContain('gemini-3.8-flash-low')
+    expect(modelIDs).toEqual([
+      'gemini-4-neon', 'gemini-4-neon-low', 'gemini-4-neon-medium', 'gemini-4-neon-high', 'gemini-4-neon-xhigh',
+      'gemini-4-carbon', 'gemini-4-carbon-low', 'gemini-4-carbon-medium', 'gemini-4-carbon-high',
+      'gemini-4-hydrogen', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh',
+      'claude-opus-5-5', 'claude-opus-5-5-low', 'claude-opus-5-5-medium', 'claude-opus-5-5-high',
+      'claude-sonnet-5-5', 'claude-sonnet-5-5-low', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-high'
+    ])
+    expect((wrapper.vm as any).selectedModelId).toBe('gemini-4-neon')
   })
 
   it('gemini 图片模型测试会携带提示词并渲染图片预览', async () => {

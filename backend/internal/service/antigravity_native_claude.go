@@ -1,30 +1,18 @@
 // Anthropic (/v1/messages) protocol support for PlatformAntigravityNative.
 //
-// Antigravity serves Claude 4.6 through the SAME cloudcode-pa
+// Antigravity serves Claude through the SAME cloudcode-pa
 // v1internal:streamGenerateContent endpoint it uses for Gemini — the model
-// name is simply a Claude wire ID. Verified against real agy.exe (1.1.24,
-// SHA-256 7585871b…880c95 and 1.1.25, SHA-256 dbc665f9…2b3c) with
-// hash-bound sanitized captures on 2026-09-02:
+// name is simply a Claude wire ID (claude-opus-5-5-*, claude-sonnet-5-5-*).
+// The native Claude path is: Anthropic request -> (the legacy pure
+// translator) Gemini inner request -> agy's agent envelope, exactly as for a
+// Gemini-format request (antigravity_native_agent.go) -> Gemini SSE -> (the
+// legacy pure stream processor) Anthropic SSE.
 //
-//	payload.model                                     = claude-sonnet-4-6
-//	                                                  | claude-opus-4-6-thinking
-//	payload.request.generationConfig.maxOutputTokens  = 64000
-//	payload.request.generationConfig.thinkingConfig   = {includeThoughts:true,
-//	                                                     thinkingBudget:1024}
-//	payload.request.toolConfig                        = ABSENT
-//	response                                          = Gemini-shaped
-//	                                                    candidates[].content.parts[]
+// Differences from the legacy antigravity Claude path:
 //
-// So the native Claude path is: Anthropic request -> (reuse the legacy
-// pure translator) Gemini inner request -> native v1internal envelope ->
-// native agymimic client -> Gemini SSE -> (reuse the legacy pure stream
-// processor) Anthropic SSE.
-//
-// Two deliberate differences from the legacy antigravity Claude path:
-//
-//  1. The envelope is built by wrapNativeV1Internal, so Claude inherits the
-//     native checkpoint profile, session id and per-model thinking/token
-//     defaults instead of the legacy agent/VALIDATED profile.
+//  1. The client's system prompt is not given an identity patch: like every
+//     native request it moves into the first user turn and agy's own
+//     <identity> block is the systemInstruction.
 //  2. sub2api's Gemini-only tool aggregation (call_mcp_tool, agy_list_tools,
 //     injected MCP catalog text) is NOT applied — see nativeSkipsToolInjection.
 //     Only the caller's own tool declarations reach the model, which is what
@@ -35,6 +23,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -46,13 +35,14 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/koval/agymimic/fingerprint"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
 // Forward handles Anthropic-format (/v1/messages) requests for native
-// accounts. Claude models are routed through the native v1internal pipeline;
+// accounts. Claude models are routed through the native agent pipeline;
 // any other requested model is rejected with a clear Anthropic-shaped error
 // pointing at the Gemini endpoints.
 func (s *AntigravityNativeGatewayService) Forward(
@@ -61,6 +51,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 	account *Account,
 	body []byte,
 	isStickySession bool,
+	opts ...NativeForwardOption,
 ) (*ForwardResult, error) {
 	if account == nil {
 		return nil, fmt.Errorf("native claude: nil account")
@@ -68,6 +59,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 	if account.Platform != domain.PlatformAntigravityNative {
 		return nil, fmt.Errorf("native claude: wrong platform %q", account.Platform)
 	}
+	forwardOpts := applyNativeForwardOptions(opts)
 
 	startTime := time.Now()
 
@@ -80,50 +72,31 @@ func (s *AntigravityNativeGatewayService) Forward(
 		return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error", "Missing model")
 	}
 
-	// Whitelist / mapping is shared with the legacy antigravity platform.
+	// Whitelist / mapping, with the native platform's own defaults.
 	mappedModel := mapAntigravityModel(account, originalModel)
 	if mappedModel == "" {
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		return nil, writeClaudeProtocolError(c, http.StatusForbidden, "permission_error",
 			fmt.Sprintf("model %s not in whitelist", originalModel))
 	}
-	thinkingEnabled := claudeReq.Thinking != nil &&
-		(claudeReq.Thinking.Type == "enabled" || claudeReq.Thinking.Type == "adaptive")
-	mappedModel = applyThinkingModelSuffix(mappedModel, thinkingEnabled)
 
-	// Claude 5.5 is exposed upstream only as exact per-effort tier IDs
-	// (claude-opus-5-5-{low,medium,high}); the bare family name is a local
-	// virtual alias whose tier is chosen from the caller's effort signal.
-	viaLevelAlias := antigravity.IsLevelTierVirtualAlias(mappedModel)
-	if viaLevelAlias {
-		mappedModel = antigravity.ResolveLevelTierAlias(mappedModel, claudeEffortLevel(body, &claudeReq))
-	}
-
-	// Fail an unsatisfiable thinking budget locally, before any upstream call.
-	// The provider floors budget_tokens at 1024 (live-probed 2026-09-04) and a
-	// violation is permanent for this payload, so sending it upstream only
-	// burns one account after another and finally reports 502 — hiding the
-	// precise, actionable reason from the caller. Answer directly instead.
-	//
-	// Claude 5.5 is exempt: budgets of 512, and budgets above max_tokens,
-	// both return 200 there (live-probed 2026-11-28).
-	if thinkingEnabled && !antigravity.IsLevelTierModel(mappedModel) && claudeReq.Thinking.BudgetTokens > 0 &&
-		claudeReq.Thinking.BudgetTokens < nativeClaudeMinThinkingBudget {
-		slog.WarnContext(ctx, "native claude: rejecting sub-floor thinking budget before dispatch",
+	// Only agy's current families are served; a family name takes the tier
+	// the caller's effort selects. A removed or unknown model gets a local
+	// 404 without contacting upstream.
+	wireModel, served := agynative.ResolveModel(mappedModel, claudeEffortLevel(body, &claudeReq))
+	if !served {
+		slog.WarnContext(ctx, "native claude: model not served",
 			slog.Int64("account_id", account.ID),
 			slog.String("model", originalModel),
-			slog.Int("requested_budget_tokens", claudeReq.Thinking.BudgetTokens),
-			slog.Int("min_thinking_budget", nativeClaudeMinThinkingBudget))
-		return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error",
-			fmt.Sprintf("thinking.budget_tokens must be greater than or equal to %d for %s; max_tokens must also be greater than budget_tokens",
-				nativeClaudeMinThinkingBudget, originalModel))
+			slog.String("mapped_model", mappedModel))
+		return nil, writeClaudeProtocolError(c, http.StatusNotFound, "not_found_error", nativeModelNotServedMessage(originalModel))
 	}
 
 	// Non-Claude models over the Anthropic protocol stay unsupported: the
 	// Gemini families are reachable (and already validated) through the
 	// /antigravity-native/v1beta endpoints, and silently re-shaping a Gemini
 	// request here would bypass the slider/wire-model contract.
-	if !nativeIsClaudeModel(mappedModel) {
+	if !nativeIsClaudeModel(wireModel) {
 		msg := `{"type":"error","error":{"type":"invalid_request_error","message":"native antigravity accounts accept the Anthropic /v1/messages protocol for Claude models only — use the Gemini /v1beta endpoints for Gemini models, or route this request to a legacy antigravity account"}}`
 		return nil, &UpstreamFailoverError{
 			StatusCode:             http.StatusBadRequest,
@@ -134,8 +107,8 @@ func (s *AntigravityNativeGatewayService) Forward(
 	}
 
 	// Skip an account upstream already said cannot see this model.
-	if s.modelAvailability.isUnavailable(account.ID, mappedModel, time.Now()) {
-		return nil, nativeModelUnavailableError(mappedModel, true)
+	if s.modelAvailability.isUnavailable(account.ID, wireModel, time.Now()) {
+		return nil, nativeModelUnavailableError(wireModel, true)
 	}
 
 	// Same proactive guards as ForwardGemini so a dead or exhausted account
@@ -150,8 +123,8 @@ func (s *AntigravityNativeGatewayService) Forward(
 			RetryableOnSameAccount: false,
 		}
 	}
-	if s.nativeIsFamilyExhausted(account.ID, mappedModel) {
-		resetAt := s.nativeFamilyResetForModel(account.ID, mappedModel)
+	if s.nativeIsFamilyExhausted(account.ID, wireModel) {
+		resetAt := s.nativeFamilyResetForModel(account.ID, wireModel)
 		if !resetAt.IsZero() && s.accountRepo != nil {
 			_ = s.accountRepo.SetRateLimited(ctx, account.ID, resetAt)
 		}
@@ -164,7 +137,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 		}
 	}
 
-	cli, err := s.getClient(ctx, account)
+	cli, proxyURL, err := s.clientFor(ctx, account)
 	if err != nil {
 		uErr := classifyNativeUpstreamErr(err, "getClient")
 		if uErr.StatusCode == http.StatusUnauthorized {
@@ -172,26 +145,20 @@ func (s *AntigravityNativeGatewayService) Forward(
 		}
 		return nil, uErr
 	}
-
-	s.ensureMetricsLoop(ctx, account, s.resolveProxyURL(ctx, account))
+	acct, sku, err := s.prepareNativeGeneration(ctx, account, cli, proxyURL, wireModel, true)
+	if err != nil {
+		return nil, err
+	}
 
 	// Reuse the legacy pure Claude -> Gemini translator, then keep only its
-	// inner request: the native envelope is built by wrapNativeV1Internal so
-	// Claude gets the same checkpoint profile, session id and defaults as
-	// every other native request.
-	transformOpts := s.claudeTransformOptions(ctx)
-	wrapped, err := antigravity.TransformClaudeToGeminiWithOptions(&claudeReq, cli.ProjectID(), mappedModel, transformOpts)
+	// inner request: the agent envelope replaces the legacy one.
+	wrapped, err := antigravity.TransformClaudeToGeminiWithOptions(&claudeReq, acct.project, wireModel, claudeTransformOptions())
 	if err != nil {
 		return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}
 	innerBody, err := extractNativeInnerRequest(wrapped)
 	if err != nil {
 		return nil, fmt.Errorf("native claude: extract inner request: %w", err)
-	}
-	if viaLevelAlias {
-		// The alias used the caller's budget only to pick a tier. Send that
-		// tier's own thinkingLevel, exactly as real agy does.
-		innerBody = antigravity.NormalizeLevelTierBody(innerBody, mappedModel)
 	}
 
 	// Schema normalization only. Tool INJECTION stays off for Claude
@@ -204,54 +171,42 @@ func (s *AntigravityNativeGatewayService) Forward(
 
 	// Anthropic legitimately allows a trailing assistant turn (prefill), but
 	// this upstream refuses any request whose final Gemini turn is a model
-	// turn, and misreports it as a missing thought_signature when that turn
-	// holds an unsigned function call. Reject locally with the accurate reason
-	// instead of failing over across accounts.
+	// turn other than a tool result, and misreports it as a missing
+	// thought_signature when that turn holds an unsigned function call.
+	// Reject locally with the accurate reason instead of failing over.
 	if endsWithModelTurn, shape := geminiRequestEndsWithModelTurn(innerBody); endsWithModelTurn {
 		slog.WarnContext(ctx, "native claude: rejecting request ending with an assistant turn",
 			slog.Int64("account_id", account.ID),
 			slog.String("model", originalModel),
-			slog.String("wire_model", mappedModel),
+			slog.String("wire_model", wireModel),
 			slog.String("last_turn", shape))
 		return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error",
 			nativeTrailingModelTurnMessage)
 	}
 
-	// Surface the one case where sub2api declines to add thinking: the caller
-	// pinned max_tokens at or below the provider's 1024 budget floor, so no
-	// valid thinking budget exists. Never let that pass unnoticed — a WARN log
-	// plus a response header make the downgrade observable to both operators
-	// and clients (an accidental low max_tokens is otherwise invisible).
-	if maxOut, suppressed := claudeThinkingSuppressedInBody(innerBody, mappedModel); suppressed {
-		slog.WarnContext(ctx, "native claude: thinking disabled, caller max_tokens below provider minimum budget",
-			slog.Int64("account_id", account.ID),
-			slog.String("model", originalModel),
-			slog.String("wire_model", mappedModel),
-			slog.Int("max_output_tokens", maxOut),
-			slog.Int("min_thinking_budget", nativeClaudeMinThinkingBudget),
-			slog.String("remedy", "raise max_tokens above the minimum thinking budget to re-enable thinking"))
-		c.Header("x-sub2api-thinking", "disabled_max_tokens_below_min_budget")
+	clientKey := ""
+	if claudeReq.Metadata != nil {
+		clientKey = claudeReq.Metadata.UserID
 	}
-
-	envelope, err := wrapNativeV1Internal(cli.ProjectID(), mappedModel, innerBody)
-	if err != nil {
-		return nil, fmt.Errorf("native claude: envelope: %w", err)
-	}
+	convKey := acct.conversationKey(forwardOpts.conversationScope, clientKey, json.RawMessage(gjson.GetBytes(innerBody, "contents").Raw))
 
 	slog.InfoContext(ctx, "native: claude request prepared",
 		slog.Int64("account_id", account.ID),
 		slog.String("model", originalModel),
-		slog.String("wire_model", mappedModel),
+		slog.String("wire_model", wireModel),
 		slog.Bool("stream", claudeReq.Stream),
-		slog.Bool("thinking", thinkingEnabled),
 		slog.Bool("tool_injection", false),
 		slog.Int("builtin_tools_count", len(toolReport.BuiltinTools)),
 		slog.Int("schemas_normalized", toolReport.Normalized))
 
 	// Antigravity only streams; a non-streaming client request is served by
 	// collecting the stream and converting once (same as legacy).
-	resp, err := cli.RawRequest(ctx, "/v1internal:streamGenerateContent?alt=sse", envelope)
+	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, innerBody, convKey)
 	if err != nil {
+		var reqErr *nativeRequestError
+		if errors.As(err, &reqErr) {
+			return nil, writeClaudeProtocolError(c, http.StatusBadRequest, "invalid_request_error", reqErr.Error())
+		}
 		uErr := classifyNativeUpstreamErr(err, "upstream")
 		if uErr.StatusCode == http.StatusUnauthorized {
 			s.pauseAccountForReauth(ctx, account, err.Error(), uErr.ResponseBody)
@@ -282,20 +237,16 @@ func (s *AntigravityNativeGatewayService) Forward(
 		// already consumed. Re-reading resp.Body here would yield zero bytes
 		// and turn a precise upstream message into a blind failover.
 		if demoted == 0 {
-			return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, mappedModel, claudeReq.Stream, resp, raw, envelope)
+			return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, wireModel, claudeReq.Stream, resp, raw, envelope)
 		}
 
-		logNativeUpstreamError(ctx, account.ID, originalModel, mappedModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
+		logNativeUpstreamError(ctx, account.ID, originalModel, wireModel, "streamGenerateContent", claudeReq.Stream, resp.StatusCode, resp.Header, raw, envelope)
 		slog.WarnContext(ctx, "native claude: upstream rejected thinking signature, retrying without signed thinking",
 			slog.Int64("account_id", account.ID),
 			slog.String("model", originalModel),
 			slog.Int("thought_parts_demoted", demoted))
 
-		retryEnvelope, wrapErr := wrapNativeV1Internal(cli.ProjectID(), mappedModel, retryBody)
-		if wrapErr != nil {
-			return nil, fmt.Errorf("native claude: envelope: %w", wrapErr)
-		}
-		retryResp, retryErr := cli.RawRequest(ctx, "/v1internal:streamGenerateContent?alt=sse", retryEnvelope)
+		retryResp, retryEnvelope, retryErr := s.agent.send(ctx, cli, acct, sku, retryBody, convKey)
 		if retryErr != nil {
 			uErr := classifyNativeUpstreamErr(retryErr, "upstream")
 			if uErr.StatusCode == http.StatusUnauthorized {
@@ -304,14 +255,14 @@ func (s *AntigravityNativeGatewayService) Forward(
 			return nil, uErr
 		}
 		_ = resp.Body.Close()
-		resp = retryResp
+		resp, envelope = retryResp, retryEnvelope
 		defer func() { _ = retryResp.Body.Close() }()
 		c.Header("X-Sub2api-Thinking", "demoted_signature_rejected")
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(resp.Body)
-		return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, mappedModel, claudeReq.Stream, resp, raw, envelope)
+		return s.handleClaudeUpstreamStatus(ctx, c, account, originalModel, wireModel, claudeReq.Stream, resp, raw, envelope)
 	}
 
 	requestID := resp.Header.Get("x-request-id")
@@ -337,7 +288,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 		RequestID:        requestID,
 		Usage:            *usage,
 		Model:            originalModel,
-		UpstreamModel:    mappedModel,
+		UpstreamModel:    wireModel,
 		Stream:           claudeReq.Stream,
 		Duration:         time.Since(startTime),
 		FirstTokenMs:     streamRes.firstTokenMs,
@@ -345,28 +296,24 @@ func (s *AntigravityNativeGatewayService) Forward(
 	}, nil
 }
 
-// claudeTransformOptions mirrors the legacy resolver. The identity patch is
-// forced on because the Antigravity upstream rejects requests without it
-// (legacy learned this the hard way: missing identity -> HTTP 429).
-func (s *AntigravityNativeGatewayService) claudeTransformOptions(ctx context.Context) antigravity.TransformOptions {
+// claudeTransformOptions keeps the translator from patching an identity into
+// the system prompt: the agent envelope sends agy's own <identity> block and
+// moves the client's prompt into the first user turn.
+func claudeTransformOptions() antigravity.TransformOptions {
 	opts := antigravity.DefaultTransformOptions()
-	if s.settingService != nil {
-		opts.IdentityPatch = s.settingService.GetIdentityPatchPrompt(ctx)
-	}
-	opts.EnableIdentityPatch = true
+	opts.EnableIdentityPatch = false
 	return opts
 }
 
+// legacySystemPromptEndMarker is the separator the legacy translator appends
+// to every system prompt for its identity patch. Without the patch it is
+// noise, and on the agent wire it would land in the user's first turn.
+const legacySystemPromptEndMarker = "\n--- [SYSTEM_PROMPT_END] ---"
+
 // extractNativeInnerRequest peels the `request` object out of the envelope
-// produced by TransformClaudeToGeminiWithOptions. The native gateway rebuilds
-// its own envelope, so passing the legacy one through unchanged would hit
-// wrapNativeV1Internal's prebuilt-envelope passthrough and skip the native
-// per-model defaults.
-//
-// The legacy translator also sets toolConfig.functionCallingConfig.mode to
-// "VALIDATED". Real agy.exe sends Claude requests with no toolConfig at all
-// (hash-bound captures, 2026-09-02), so drop it here and let the native
-// defaults leave it unset.
+// produced by TransformClaudeToGeminiWithOptions, without the legacy system
+// prompt end marker. The agent envelope is built from it; the legacy envelope
+// would otherwise be taken for a client-built one and passed through.
 func extractNativeInnerRequest(wrapped []byte) ([]byte, error) {
 	if !gjson.ValidBytes(wrapped) {
 		return nil, fmt.Errorf("transformed body is not valid JSON")
@@ -376,12 +323,24 @@ func extractNativeInnerRequest(wrapped []byte) ([]byte, error) {
 		return nil, fmt.Errorf("transformed body has no request object")
 	}
 	out := []byte(inner.Raw)
-	if gjson.GetBytes(out, "toolConfig").Exists() {
-		stripped, err := sjson.DeleteBytes(out, "toolConfig")
-		if err != nil {
-			return nil, fmt.Errorf("strip toolConfig: %w", err)
+	parts := gjson.GetBytes(out, "systemInstruction.parts").Array()
+	kept := make([]json.RawMessage, 0, len(parts))
+	for _, part := range parts {
+		if part.Get("text").String() != legacySystemPromptEndMarker {
+			kept = append(kept, json.RawMessage(part.Raw))
 		}
-		out = stripped
+	}
+	if len(kept) == len(parts) {
+		return out, nil
+	}
+	var err error
+	if len(kept) == 0 {
+		out, err = sjson.DeleteBytes(out, "systemInstruction")
+	} else {
+		out, err = sjson.SetBytes(out, "systemInstruction.parts", kept)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("drop system prompt end marker: %w", err)
 	}
 	return out, nil
 }
@@ -502,30 +461,6 @@ func claudeEffortLevel(body []byte, req *antigravity.ClaudeRequest) string {
 	default:
 		return "high"
 	}
-}
-
-// claudeThinkingSuppressedInBody is the []byte form of claudeThinkingSuppressed
-// used by the request path, which handles the inner request as raw JSON.
-func claudeThinkingSuppressedInBody(body []byte, wireModel string) (int, bool) {
-	if !nativeIsClaudeModel(wireModel) || !gjson.ValidBytes(body) {
-		return 0, false
-	}
-	gc := gjson.GetBytes(body, "generationConfig")
-	if !gc.IsObject() {
-		return 0, false
-	}
-	if gc.Get("thinkingConfig.thinkingBudget").Exists() {
-		return 0, false
-	}
-	maxOut := gc.Get("maxOutputTokens")
-	if !maxOut.Exists() {
-		return 0, false
-	}
-	budget := thinkingBudgetForModel(wireModel)
-	if budget <= 0 || int(maxOut.Int()) > budget {
-		return 0, false
-	}
-	return int(maxOut.Int()), true
 }
 
 // claudeRequestIsPermanentlyInvalid reports whether an upstream 400 describes a

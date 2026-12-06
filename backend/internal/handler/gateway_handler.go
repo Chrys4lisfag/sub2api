@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkgerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -814,7 +815,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			case account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey:
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			case account.Platform == service.PlatformAntigravityNative && account.Type != service.AccountTypeAPIKey:
-				result, err = h.antigravityNativeGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
+				result, err = h.antigravityNativeGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession,
+					service.WithNativeConversation(strconv.FormatInt(currentAPIKey.ID, 10), ""))
 			default:
 				result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
 			}
@@ -1231,6 +1233,14 @@ func mergeModelIDs(primary, secondary []string) []string {
 // AntigravityModels 返回 Antigravity 支持的全部模型
 // GET /antigravity/models
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
+	if forcePlatform, ok := middleware2.GetForcePlatformFromContext(c); ok && forcePlatform == service.PlatformAntigravityNative {
+		// antigravity_native serves only agy's current families.
+		c.JSON(http.StatusOK, gin.H{
+			"object": "list",
+			"data":   agynative.ClaudeModels(),
+		})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"object": "list",
 		"data":   antigravity.DefaultModels(),

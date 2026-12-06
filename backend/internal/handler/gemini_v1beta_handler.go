@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/gemini"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/googleapi"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
@@ -46,6 +47,11 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 		return
 	}
 
+	// antigravity_native serves only agy's current families.
+	if forcePlatform == service.PlatformAntigravityNative {
+		c.JSON(http.StatusOK, agynative.GeminiModels())
+		return
+	}
 	// 强制 antigravity 模式：返回 antigravity 支持的模型列表
 	if service.IsAntigravityFamily(forcePlatform) {
 		c.JSON(http.StatusOK, antigravity.FallbackGeminiModelsList())
@@ -99,6 +105,15 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 		return
 	}
 
+	if forcePlatform == service.PlatformAntigravityNative {
+		model, ok := agynative.GeminiModel(modelName)
+		if !ok {
+			googleError(c, http.StatusNotFound, "model "+modelName+" is not served by antigravity_native")
+			return
+		}
+		c.JSON(http.StatusOK, model)
+		return
+	}
 	// 强制 antigravity 模式：返回 antigravity 模型信息
 	if service.IsAntigravityFamily(forcePlatform) {
 		c.JSON(http.StatusOK, antigravity.FallbackGeminiModel(modelName))
@@ -243,6 +258,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// 3) select account (sticky session based on request body)
 	// 优先使用 Gemini CLI 的会话标识（privileged-user-id + tmp 目录哈希）
 	sessionHash := extractGeminiCLISessionHash(c, body)
+	geminiCLISessionHash := sessionHash
 	if sessionHash == "" {
 		// Fallback: 使用通用的会话哈希生成逻辑（适用于其他客户端）
 		parsedReq, _ := service.ParseGatewayRequest(service.NewRequestBodyRef(body), domain.PlatformGemini)
@@ -364,7 +380,13 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), apiKey.GroupID, sessionKey, modelName, fs.FailedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
 		if err != nil {
 			if len(fs.FailedAccountIDs) == 0 {
-				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, modelName, service.PlatformGemini)
+				diagPlatform := service.PlatformGemini
+				if fp, ok := middleware.GetForcePlatformFromContext(c); ok && fp == service.PlatformAntigravityNative {
+					// Native accounts are their own pool: an unknown or retired
+					// model answers 404 model_not_found from it.
+					diagPlatform = fp
+				}
+				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, modelName, modelName, diagPlatform)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
@@ -500,7 +522,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 				service.WithForwardGeminiSession(sessionGroupID, sessionKey),
 			)
 		case account.Platform == service.PlatformAntigravityNative && account.Type != service.AccountTypeAPIKey:
-			result, err = h.antigravityNativeGatewayService.ForwardGemini(requestCtx, c, account, modelName, action, stream, body, hasBoundSession)
+			result, err = h.antigravityNativeGatewayService.ForwardGemini(requestCtx, c, account, modelName, action, stream, body, hasBoundSession,
+				service.WithNativeConversation(strconv.FormatInt(apiKey.ID, 10), geminiCLISessionHash))
 		default:
 			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
 		}

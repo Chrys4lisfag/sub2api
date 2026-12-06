@@ -2155,3 +2155,191 @@ Found when the first real OMP request through `antigravity-direct` failed althou
 - Verified on official omp v19.2.1 in an isolated agent dir: install one-liner, login listing,
   8 models, requests on gemini-3.8-flash / gemini-4-neon (incl. xhigh), usage, token refresh.
   Not verified: a full browser login through the extension, the TUI, `install.sh`, non-Windows binaries.
+
+## agy 1.5.25 session inventory vs the relay (2026-12-06)
+
+Trigger: report that the `agy-direct` extension may get accounts suspended. agy auto-updated to
+1.5.25 (sha256 `c6b97f2e…e954`, cl `1036773067`). Full-session MITM inventory of
+`agy --model gemini-4-neon-low --dangerously-skip-permissions -p …` (one tool round trip), 23 requests:
+
+1. Bootstrap (~3 s, before any generation): `oauth2/v2/userinfo` x2 (UA `Go-http-client/1.1`),
+   `loadCodeAssist` x3, `fetchAdminControls`, `fetchUserInfo` x2, `fetchAvailableModels`,
+   `retrieveUserQuotaSummary`, `listExperiments`, `aicode.googleapis.com/v1alpha:fetchConfig` x2,
+   avatar GET from lh3.
+2. `writeTrajectoryAcls {"trajectoryId":"<uuid>"}` once, before the first `streamGenerateContent`.
+3. `play.googleapis.com/log` (Clearcut, HTTP/2, `application/octet-stream` protobuf, mostly gzip,
+   **authenticated with the account's bearer token**, UA `Go-http-client/2.0`): at start
+   (installation id, version, settings) and **after every model step** (68–73 KB gzipped,
+   ~185–206 KB raw). Those carry the trajectory/cascade ids, the upstream `responseId`,
+   model id, tier id, `time_to_first_token`, `duration_ms`, and event names such as
+   `agent_misalignment_response_generation`.
+4. `streamGenerateContent` envelope is unchanged from 1.5.19 (same top/inner keys, labels,
+   generationConfig). `sessionId` is a signed int64 decimal (sample was negative, 20 chars).
+
+What the relay v0.2.2 sends for the same work: `fetchAvailableModels` + `streamGenerateContent`
+only. Differences that a server can observe:
+
+- No Clearcut telemetry at all, so every `responseId` the backend issued has no matching client
+  log; no `writeTrajectoryAcls` for the trajectory ids it invents; no bootstrap calls.
+  (Matches the earlier note that direct API use without the heartbeat/RecordEvent layer was banned.)
+- Cold installs advertise **1.5.19** (built-in) while agy is 1.5.25; the update path needs 60 s
+  uptime and a 235 MB download.
+- `sessionId` always positive 19 digits in [1e18, 2^62); agy's is any int64.
+- Roster drift: 1.5.25 no longer offers `gemini-3.8-flash`, `gemini-4-argon`, `gpt-oss-120b`
+  (absent from `models`, `groupedModels` and the picker). The extension's static fallback and the
+  fork's bundled roster still list them.
+- Inherent: prompt content is OMP's (no `<USER_REQUEST>` wrapper, no agy tool set, 26.8 KB agy
+  system prompt absent).
+
+Not established: which of these Google actually acts on; no suspended account was examined.
+Static strings diff 1.5.19 -> 1.5.25 showed new `v1internal` mesh/device methods and
+`user_data_collection_force_disabled`, `BUCKET_ID_SOURCE_HASHED_GAIA_ID`; not analysed further.
+Clearcut protobuf schema not decoded yet.
+
+## Relay v0.2.3 and the fork switched to the plugin (2026-12-06)
+
+- `omp-agy-direct` v0.2.3 (`6f40530`): built-in identity agy 1.5.25 / cl 1036773067; release check at
+  start, every 3 h and on "no longer supported"; a new changelist is read with bounded HTTP Range
+  requests against the `windows_amd64` artifact (206 required, 96 MB cap), so the advertised OS/arch
+  is always windows/amd64; per-account start-up calls copied from the 1.5.25 capture and
+  `writeTrajectoryAcls` once per trajectory; signed int64 `sessionId`; `last_execution_id` label from
+  a conversation's second prompt on; five model families. Still not sent: Clearcut telemetry.
+  Still different: prompt shape, TLS extension 50.
+- The oh-my-pi fork no longer has a built-in `antigravity-direct` provider (revert `ec313169fa`,
+  local). The user's profile uses the plugin: `~/.omp/agent/extensions/agy-direct`, credential row
+  `agy-direct` copied from the old `antigravity-direct` row (kept), `config.yml` profile `neon2` and
+  one fallback chain now reference `agy-direct/…`. Backups: `agent.db.backup-20261206-agyplugin`,
+  `config.yml.backup-20261206-agydirect`.
+- Trap: `config.yml` has `autoResume: true`, so `omp -p` run inside a project folder resumes that
+  folder's latest session and sends its whole context. Test one-shots with `--no-session` from a
+  temp directory.
+
+## Gateway moved to the agent wire format (2026-12-06)
+
+The sub2api `antigravity_native` platform now sends what agy 1.5.25 sends, ported from relay
+v0.2.3 into `backend/third_party/agymimic/agent/` (gateway glue:
+`internal/service/antigravity_native_agent.go`). Uncommitted at the time of writing.
+
+What changed:
+
+- **Identity.** Built-in agy 1.5.25 / cl 1036773067 (User-Agent always windows/amd64).
+  `fingerprint.Install` checks the updater manifest at start (30 s cap), every 3 h and after a
+  "no longer supported" answer; a newer release is advertised only after its changelist was read
+  with bounded HTTP Range requests from the `windows_amd64` artifact. The Unleash metrics loop
+  (`agymimic/metrics`) is removed.
+- **Agent envelope on both routes.** Gemini `/v1beta` bodies and Anthropic `/v1/messages`
+  bodies (through the legacy translator, inner request only) go out as one
+  `requestType: agent` envelope to `streamGenerateContent?alt=sse`, protojson-style bytes,
+  fixed per-SKU `generationConfig`, no `toolConfig`. Non-streaming clients get the stream read
+  whole and merged. Client-built v1internal envelopes still pass through as before.
+- **System prompt move.** `systemInstruction` is only agy's `<identity>` block; the client's
+  system text (and the gateway's injected MCP instructions) leads the first user turn as
+  `<system_instructions>…</system_instructions>`. Unsigned model function calls get
+  `skip_thought_signature_validator`; a turn of only tool results is sent as role `model`.
+- **Start-up calls.** Once per process and account, before its first generation, in agy's order:
+  userinfo (+avatar) | loadCodeAssist → fetchAdminControls | fetchUserInfo | fetchAvailableModels |
+  retrieveUserQuotaSummary → loadCodeAssist → userinfo (+avatar) | listExperiments | fetchUserInfo →
+  loadCodeAssist | fetchConfig x2. Redone when proxy, refresh token or email change, or the
+  account is invalidated.
+- **ACL.** `writeTrajectoryAcls {"trajectoryId":…}` once per new trajectory, before its first
+  stream. Conversations are keyed by account + API key + client session key when present (Gemini
+  CLI session hash, body `sessionId`, Claude `metadata.user_id`) + a hash of the client's original
+  first user text (before the system-prompt move), so independent one-shot requests under one
+  constant session hash (production's `gemini:1`) get separate trajectories while follow-up turns
+  stay on one; the second prompt carries `last_execution_id`, same cascade/trajectory/session ids,
+  step +2.
+- **Catalog-based account exclusion.** The start-up `fetchAvailableModels` answer is the
+  account's catalog (refetched after 10 min); the scheduler skips accounts whose catalog lacks
+  the model, dispatch fails over without a stream call; an unloadable catalog falls back to the
+  static roster.
+- **Roster.** Five families, 22 ids: `gemini-4-neon` and `gemini-4-hydrogen` (low/medium/high/
+  xhigh), `gemini-4-carbon`, `claude-opus-5-5`, `claude-sonnet-5-5` (low/medium/high), plus the bare
+  family aliases (effort picks the tier, default medium). Anything else is a local 404 in the
+  client's error shape with no upstream call.
+- **Migration 181** prunes native accounts' `model_mapping` entries whose target is not one of
+  the 22 ids (legacy accounts untouched; rerun changes nothing).
+- **Project id rule.** Generations use the project the start-up `loadCodeAssist` names (every
+  capture: `aicode-consumers`); if it names none, the project stored at onboarding unless it is
+  agymimic's `rising-fact-p41fc` discovery fallback; otherwise `aicode-consumers`.
+
+Fixed during the live proof:
+
+- **Token refresh went around the account proxy.** `api.Client.ensureFresh` used
+  `auth.Refresh` (`http.DefaultClient`: HTTP/2, Go TLS, process proxy), so Google saw the refresh
+  from the gateway host while every other call came from the account proxy. It now uses
+  `auth.RefreshWithClient` with the account's client (HTTP/1.1, agy transport, account proxy).
+  Test: `agymimic/api TestTokenRefreshUsesClientHTTPClient`; live: token call now
+  `HTTP/1.1`, `Go-http-client/1.1`, header order `Host, User-Agent, Content-Length, Content-Type,
+  Accept-Encoding`.
+- **Default mapping handed the legacy list to native accounts.** The admin sync now runs per
+  platform (legacy mapping to `antigravity`, `DefaultAntigravityNativeModelMapping` to
+  `antigravity_native`; repository query `WHERE platform = $2`), `GET …/default-model-mapping`
+  takes `?platform=antigravity_native`, and the create-account form asks for the platform's own
+  defaults. Neither runs at start-up and migration 181 applies once by filename, so nothing undoes
+  181. Tests: `TestSyncAntigravityDefaultModelMappingsPerPlatform`,
+  `TestGetAntigravityDefaultModelMappingByPlatform`, updated repository sync tests, frontend
+  `useModelWhitelist.spec.ts`.
+
+Live proof (`internal/service/antigravity_native_live_test.go`, `TestNativeLiveGate`, through
+mitmdump, one consumer account, 5 generations in total):
+
+| case | entry point | status | wire model | answer |
+|---|---|---|---|---|
+| retired `gemini-3.8-flash` | ForwardGemini | 404 `NOT_FOUND`, 0 upstream calls | - | - |
+| `gemini-4-neon` non-stream | ForwardGemini | 200 | `gemini-4-neon-medium` | `391` |
+| same conversation, 2nd prompt | ForwardGemini | 200 | `gemini-4-neon-medium` | `400` |
+| `gemini-4-carbon` stream, system `You are Claude Code. Answer briefly.`, level LOW | ForwardGemini | 200 | `gemini-4-carbon-low` | `391` |
+| `claude-sonnet-5-5`, unsigned `tool_use` + tool result, budget 2048 | Forward | 200 | `claude-sonnet-5-5-low` | `The number in secret.txt is **4721**.` |
+
+So upstream accepts the identity-only `systemInstruction` with the blocked sentence in the user
+turn, the skip sentinel on a Claude function call and the `model`-role tool result. The second
+prompt carried `last_execution_id`, the same cascade, trajectory and session ids, step 2,
+`request_id …-1`, and no second start-up or ACL (agy's own second prompt, rawD #20, has the same
+label pattern).
+
+Side by side with agy (`re1525/c.jsonl` without `play.googleapis.com`) for the fresh-account
+session: all 16 start-up/ACL calls match in host+path, method, HTTP/1.1, header-name order,
+User-Agent and body (byte-equal; ACL after masking the uuid); order matches within agy's parallel
+groups. The first `streamGenerateContent` matches in top-level and inner key order, label keys,
+`systemInstruction` keys, `sessionId` shape (signed int64 string), `requestId` shape
+(`agent/<uuid>/<ms>/<uuid>/<step>`), `, `-separated protojson spacing and raw `<`/`&`.
+Remaining differences:
+
+- Clearcut `play.googleapis.com/log` telemetry is not sent (5 calls in the agy session).
+- Gateway-only calls: the updater manifest GET (once per process and every 3 h, not per account;
+  HTTP/2, `Go-http-client/2.0`, headers `accept-encoding, user-agent`; no Range calls since 1.5.25
+  is current) and the OAuth token refresh. agy's capture has neither (its token was fresh), so
+  their agy shape is unknown.
+- The start-up begins after the token refresh (~2 s later than agy's first call); ACL-to-stream
+  gap 0.38 s vs agy 0.14 s.
+- Prompt content by design: no `<USER_REQUEST>` wrapper, no agy tool set (`tools` absent when the
+  client sends none), no 26.8 KB agy system prompt; client system text in `<system_instructions>`.
+- Tier/`model_enum`/`thinkingLevel` follow the client's request (`gemini-4-neon-medium`, M533 vs
+  agy's `-low`, M534); model-turn `thoughtSignature`s are whatever the client replays.
+- agy's second stream (a tool-result step of the same execution) has no counterpart in this case.
+- TLS: not observable through mitmdump; extension 50 (ML-DSA in signature_algorithms_cert) still
+  differs (pinned by `transport.TestClientHelloMatchesAgy`).
+
+Known risks:
+
+- First request per account waits for the start-up (~3-4 s live, up to 1 min).
+- After a restart every account redoes the start-up; dashboard quota fetches trigger it too.
+- Conversation state is in memory only (lost on restart: the next prompt starts a new trajectory
+  with a new ACL). Repeated requests with the same first user text under the same API key and
+  session key (or with no session key) share one trajectory whose step keeps growing.
+- `fetchConfig` was 200 for this consumer account; accounts without the `aicode` scope not checked.
+
+Run the gate: `SUB2API_AGY_LIVE_CREDENTIALS_FILE=<{"refresh_token","email","project_id"}>
+[SUB2API_AGY_LIVE_PROXY_URL=http://127.0.0.1:18080] [SUB2API_AGY_LIVE_CASES=retired,neon,second,carbon,claude]
+go test ./internal/service -run '^TestNativeLiveGate$' -v -count=1` (4 generations for all cases);
+`TestNativeLiveGateBodiesOffline` checks the same bodies against a fake upstream first.
+
+Tests (all run 2026-12-06, without the live variables set): `go build ./...` OK;
+`go test ./internal/service ./internal/pkg/antigravity ./internal/pkg/antigravity_native ./internal/handler
+./internal/handler/admin ./internal/repository ./internal/domain ./migrations ./cmd/... -count=1` all ok;
+`cd third_party/agymimic && go test ./... -count=1` all ok; frontend `vue-tsc --noEmit` clean and
+`vitest run src/components/account src/composables src/views/admin` 314 passed, 2 failed in untouched
+`RiskControlView.spec.ts` and `PlanEditDialog.spec.ts` (pre-existing, unrelated to model mappings).
+Unit coverage of the port: exact envelope bytes (Gemini and Claude), start-up order and the ACL
+before the stream, second prompt, non-stream merge, start-up once under concurrency, catalog
+exclusion and failover, retired-model 404, system reshape, static-roster fallback, project rule.

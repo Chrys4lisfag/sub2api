@@ -363,16 +363,33 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 type antigravityDefaultModelMappingSyncRepository interface {
 	SyncAntigravityDefaultModelMappings(
 		ctx context.Context,
+		platform string,
 		defaultMapping map[string]string,
 	) (*AntigravityDefaultModelMappingSyncResult, error)
 }
 
+// SyncAntigravityDefaultModelMappings adds each platform's missing default
+// mappings to its accounts: the legacy mapping to antigravity accounts, the
+// native roster to antigravity_native accounts.
 func (s *adminServiceImpl) SyncAntigravityDefaultModelMappings(ctx context.Context) (*AntigravityDefaultModelMappingSyncResult, error) {
 	repo, ok := s.accountRepo.(antigravityDefaultModelMappingSyncRepository)
 	if !ok {
 		return nil, errors.New("account repository does not support Antigravity default model mapping sync")
 	}
-	return repo.SyncAntigravityDefaultModelMappings(ctx, domain.DefaultAntigravityModelMapping)
+	total := &AntigravityDefaultModelMappingSyncResult{}
+	for _, platform := range []string{PlatformAntigravity, PlatformAntigravityNative} {
+		r, err := repo.SyncAntigravityDefaultModelMappings(ctx, platform, domain.DefaultAntigravityModelMappingFor(platform))
+		if err != nil {
+			return nil, err
+		}
+		total.ScannedAccounts += r.ScannedAccounts
+		total.EligibleAccounts += r.EligibleAccounts
+		total.UpdatedAccounts += r.UpdatedAccounts
+		total.UnchangedAccounts += r.UnchangedAccounts
+		total.SkippedAccounts += r.SkippedAccounts
+		total.AddedMappings += r.AddedMappings
+	}
+	return total, nil
 }
 
 // BulkUpdateAccounts updates multiple accounts in one request.

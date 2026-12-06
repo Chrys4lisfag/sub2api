@@ -242,6 +242,7 @@
 </template>
 
 <script setup lang="ts">
+import { getModelsByPlatform } from '@/composables/useModelWhitelist'
 import { computed, ref, watch, nextTick } from 'vue'
 import { useI18n } from 'vue-i18n'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -348,12 +349,23 @@ const loadAvailableModels = async () => {
   selectedModelId.value = '' // Reset selection before loading
   try {
     const models = await adminAPI.accounts.getAvailableModels(props.account.id)
-    availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity' || props.account.platform === 'antigravity_native'
-      ? sortTestModels(models)
-      : models
+    if (props.account.platform === 'antigravity_native') {
+      // Native roster (family aliases + exact tiers) in roster order; the API lists only
+      // aliases, so tiers are added here and retired ids the API may still return are dropped.
+      const apiModels = new Map(models.map((m) => [m.id, m]))
+      availableModels.value = getModelsByPlatform('antigravity_native').map(
+        (id) => apiModels.get(id) ?? { id, display_name: id, type: 'model', created_at: '' }
+      )
+    } else {
+      availableModels.value = props.account.platform === 'gemini' || props.account.platform === 'antigravity'
+        ? sortTestModels(models)
+        : models
+    }
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (props.account.platform === 'antigravity_native') {
+        selectedModelId.value = availableModels.value.find((m) => m.id === 'gemini-4-neon')?.id || availableModels.value[0].id
+      } else if (props.account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model

@@ -1,7 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +12,31 @@ import (
 	"github.com/koval/agymimic/auth"
 	"github.com/koval/agymimic/types"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// An expired access token is refreshed through the client's own HTTP client
+// (the account's proxy and agy transport), not http.DefaultClient.
+func TestTokenRefreshUsesClientHTTPClient(t *testing.T) {
+	var hosts []string
+	httpc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hosts = append(hosts, r.URL.Host+r.URL.Path)
+		return &http.Response{
+			StatusCode: 200, Header: http.Header{}, Request: r,
+			Body: io.NopCloser(strings.NewReader(`{"access_token":"fresh","expires_in":3600}`)),
+		}, nil
+	})}
+	c := New(&auth.Tokens{AccessToken: "old", RefreshToken: "r", ExpiresAt: time.Now().Add(-time.Minute)}, WithHTTPClient(httpc))
+	token, err := c.AccessToken(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "fresh" || len(hosts) != 1 || hosts[0] != "oauth2.googleapis.com/token" {
+		t.Fatalf("token %q via %v", token, hosts)
+	}
+}
 
 func TestBuildRequestEnvelope(t *testing.T) {
 	c := New(&auth.Tokens{

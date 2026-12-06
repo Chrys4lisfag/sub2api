@@ -197,6 +197,47 @@ var DefaultAntigravityModelMapping = map[string]string{
 	"tab_flash_lite_preview": "tab_flash_lite_preview",
 }
 
+// DefaultAntigravityNativeModelMapping is the default model mapping of
+// platform antigravity_native: exactly the families real agy.exe 1.5.25
+// offers (2026-12-06), each bare family name being a gateway alias resolved
+// to one tier. Retired IDs (gemini-3.8-flash, gemini-4-argon, gpt-oss-120b and
+// every older Gemini/Claude ID) are not served by this platform. Keep in step
+// with pkg/antigravity_native/roster.go.
+var DefaultAntigravityNativeModelMapping = map[string]string{
+	"gemini-4-neon":            "gemini-4-neon",
+	"gemini-4-neon-low":        "gemini-4-neon-low",
+	"gemini-4-neon-medium":     "gemini-4-neon-medium",
+	"gemini-4-neon-high":       "gemini-4-neon-high",
+	"gemini-4-neon-xhigh":      "gemini-4-neon-xhigh",
+	"gemini-4-hydrogen":        "gemini-4-hydrogen",
+	"gemini-4-hydrogen-low":    "gemini-4-hydrogen-low",
+	"gemini-4-hydrogen-medium": "gemini-4-hydrogen-medium",
+	"gemini-4-hydrogen-high":   "gemini-4-hydrogen-high",
+	"gemini-4-hydrogen-xhigh":  "gemini-4-hydrogen-xhigh",
+	"gemini-4-carbon":          "gemini-4-carbon",
+	"gemini-4-carbon-low":      "gemini-4-carbon-low",
+	"gemini-4-carbon-medium":   "gemini-4-carbon-medium",
+	"gemini-4-carbon-high":     "gemini-4-carbon-high",
+	"claude-opus-5-5":          "claude-opus-5-5",
+	"claude-opus-5-5-low":      "claude-opus-5-5-low",
+	"claude-opus-5-5-medium":   "claude-opus-5-5-medium",
+	"claude-opus-5-5-high":     "claude-opus-5-5-high",
+	"claude-sonnet-5-5":        "claude-sonnet-5-5",
+	"claude-sonnet-5-5-low":    "claude-sonnet-5-5-low",
+	"claude-sonnet-5-5-medium": "claude-sonnet-5-5-medium",
+	"claude-sonnet-5-5-high":   "claude-sonnet-5-5-high",
+}
+
+// DefaultAntigravityModelMappingFor is the default model mapping of an
+// Antigravity-family platform: the native roster for antigravity_native, the
+// legacy mapping for every other value.
+func DefaultAntigravityModelMappingFor(platform string) map[string]string {
+	if platform == PlatformAntigravityNative {
+		return DefaultAntigravityNativeModelMapping
+	}
+	return DefaultAntigravityModelMapping
+}
+
 // DefaultBedrockModelMapping 是 AWS Bedrock 平台的默认模型映射
 // 将 Anthropic 标准模型名映射到 Bedrock 模型 ID
 // 注意：此处的 "us." 前缀仅为默认值，ResolveBedrockModelID 会根据账号配置的

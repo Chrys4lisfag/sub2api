@@ -1083,6 +1083,11 @@ func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Conte
 	if account == nil {
 		return false
 	}
+	// A native account whose fetchAvailableModels catalog lacks the model
+	// is not used for it.
+	if !nativeAccountMayServe(account, requestedModel) {
+		return false
+	}
 	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
 }
 

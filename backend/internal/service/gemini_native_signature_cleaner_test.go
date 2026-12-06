@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
+	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
+	"github.com/koval/agymimic/agent"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -154,24 +156,27 @@ func TestLowerGeminiNativeThinkingForSemanticRetry_SupportsSDKConfigAndSnakeCase
 	}
 }
 
+// The semantic-empty retry lowers a family alias by lowering the body's
+// thinking level; the native resolver then sends the lower tier with that
+// tier's fixed generationConfig.
 func TestLowerGeminiNativeThinkingForSemanticRetry_ProducesMediumAGYWireShape(t *testing.T) {
-	high := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":true}}}`)
+	high := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":true}}}`)
 	medium, changed := LowerGeminiNativeThinkingForSemanticRetry(high)
 	require.True(t, changed)
 
-	wireModel := antigravity.ResolveWireFromBody("gemini-3.6-flash", medium)
-	require.Equal(t, "gemini-3.6-flash-medium", wireModel)
+	wireModel, ok := agynative.ResolveModel("gemini-4-neon", nativeGeminiBodyEffort(medium))
+	require.True(t, ok)
+	require.Equal(t, "gemini-4-neon-medium", wireModel)
 
-	wrapped, err := wrapNativeV1Internal("project", wireModel, medium)
+	sku, offered := nativeSKU(nil, wireModel)
+	require.True(t, offered)
+	req, err := agent.ParseRequest(medium)
 	require.NoError(t, err)
-	var envelope map[string]any
-	require.NoError(t, json.Unmarshal(wrapped, &envelope))
-	require.Equal(t, "gemini-3.6-flash-medium", envelope["model"])
-	request := envelope["request"].(map[string]any)
-	generationConfig := request["generationConfig"].(map[string]any)
-	thinkingConfig := generationConfig["thinkingConfig"].(map[string]any)
-	require.Equal(t, "MEDIUM", thinkingConfig["thinkingLevel"])
-	require.Equal(t, float64(4000), thinkingConfig["thinkingBudget"])
+	wrapped, _, err := agent.BuildEnvelope("aicode-consumers", sku, req, agent.NewSessions(), "")
+	require.NoError(t, err)
+	require.Equal(t, "gemini-4-neon-medium", gjson.GetBytes(wrapped, "model").String())
+	require.Equal(t, `{"includeThoughts":true, "thinkingLevel":"MEDIUM"}`, gjson.GetBytes(wrapped, "request.generationConfig.thinkingConfig").Raw)
+	require.Equal(t, int64(262144), gjson.GetBytes(wrapped, "request.generationConfig.maxOutputTokens").Int())
 }
 
 func TestLowerGeminiNativeThinkingForSemanticRetry_NestedEnvelope(t *testing.T) {
