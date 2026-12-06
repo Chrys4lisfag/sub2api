@@ -2343,3 +2343,33 @@ Tests (all run 2026-12-06, without the live variables set): `go build ./...` OK;
 Unit coverage of the port: exact envelope bytes (Gemini and Claude), start-up order and the ACL
 before the stream, second prompt, non-stream merge, start-up once under concurrency, catalog
 exclusion and failover, retired-model 404, system reshape, static-roster fallback, project rule.
+
+
+## Production deployment of the agent wire format (2026-12-06)
+
+- Commit `a007ac66b9e4f78e3f48c6253d08818cd6e4c8fb` runs on USA since 2026-12-06 16:03 UTC
+  (container healthy, revision label equals the commit, `/health` 200, start-up line
+  `identity version=1.5.25 cl=1036773067`, migrations 180 and 181 recorded, 0 of 20 native
+  accounts still list a retired id). Rollback image: `ghcr.io/chrys4lisfag/sub2api:rollback-pre-agent-20261206`
+  (= `0a81174d7`). Accounts table backup on the server:
+  `/opt/sub2api-deploy/backups/accounts-pre-a007ac6-20261206.sql.gz`.
+- **GitHub Actions is disabled for `Chrys4lisfag/sub2api`** (no run on push; dispatch answers
+  `HTTP 422: Actions has been disabled for this repository` while repo settings say enabled).
+  The image was therefore built locally with the workflow's own steps (frontend build, `go build
+  -a -tags embed`, `deploy/Dockerfile.runtime`, revision label), `docker save | gzip`, sent with
+  trzsz through Electerm, `docker load`, tagged `:latest` locally. **GHCR `:latest` is still the
+  older `13ddad595` build**: a `docker compose pull` on the server would replace the deployed
+  image with it. The local Docker login cannot push packages.
+- Smoke through the public endpoints, two passes: 16/16 HTTP 200 with the right answer on
+  `gemini-4-neon`, `-carbon`, `-hydrogen`, `claude-sonnet-5-5`, `claude-opus-5-5` (Gemini route,
+  non-stream), `gemini-4-neon-low` streaming with a client system prompt, and the Anthropic route
+  (non-stream and stream). First request after start took 18 s (per-account start-up calls);
+  later ones 2-7 s. Retired ids (`gemini-3.8-flash`, `gemini-4-argon`, `gpt-oss-120b-medium`)
+  answer a local 404 in under 10 ms. The models route lists the 22 current ids.
+- Found in production: every pool account's start-up sequence logs `fetchConfig HTTP 403`
+  (twice). Those accounts were signed in through the admin flow with the old five scopes, which
+  lack `aicode`; the personal account used for the live proof has it and gets 200. Generation is
+  unaffected, but real agy would not get a 403 there. Fix needs the admin sign-in to request
+  agy's seven scopes and the accounts to be signed in again.
+- Not caused by this release: `Calculate cost failed: pricing not found for model:
+  gemini-4-neon-low` (no pricing rows for explicit tier ids; cost recorded as 0).
