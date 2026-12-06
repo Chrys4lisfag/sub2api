@@ -2351,6 +2351,13 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 		return
 	}
 
+	// Native accounts: the served roster as the account's loaded catalog
+	// offers it (the whole roster while the catalog is unknown).
+	if account.Platform == service.PlatformAntigravityNative {
+		response.Success(c, service.NativeAccountModels(account.ID))
+		return
+	}
+
 	// Handle Antigravity accounts: return Claude + Gemini models
 	if service.IsAntigravityFamily(account.Platform) {
 		// 直接复用 antigravity.DefaultModels()，与 /v1/models 端点保持同步

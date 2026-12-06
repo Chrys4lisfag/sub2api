@@ -350,10 +350,12 @@ const loadAvailableModels = async () => {
   try {
     const models = await adminAPI.accounts.getAvailableModels(props.account.id)
     if (props.account.platform === 'antigravity_native') {
-      // Native roster (family aliases + exact tiers) in roster order; the API lists only
-      // aliases, so tiers are added here and retired ids the API may still return are dropped.
+      // Native roster (family aliases + exact tiers) in roster order, narrowed to the ids the
+      // API lists: the account's own catalog once loaded, else the whole served roster.
       const apiModels = new Map(models.map((m) => [m.id, m]))
-      availableModels.value = getModelsByPlatform('antigravity_native').map(
+      const roster = getModelsByPlatform('antigravity_native')
+      const offered = roster.filter((id) => apiModels.has(id))
+      availableModels.value = (offered.length > 0 ? offered : roster).map(
         (id) => apiModels.get(id) ?? { id, display_name: id, type: 'model', created_at: '' }
       )
     } else {

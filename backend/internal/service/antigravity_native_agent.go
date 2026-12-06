@@ -36,6 +36,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	agynative "github.com/Wei-Shaw/sub2api/internal/pkg/antigravity_native"
 	"github.com/koval/agymimic/agent"
 	"github.com/koval/agymimic/api"
@@ -274,6 +275,60 @@ func nativeAccountMayServe(account *Account, requestedModel string) bool {
 		return true
 	}
 	return nativeCatalogServes(raw.(*agent.Catalog), model)
+}
+
+// nativeIndexedCatalog is the account's loaded catalog, nil while unknown.
+func nativeIndexedCatalog(accountID int64) *agent.Catalog {
+	raw, ok := nativeCatalogIndex.Load(accountID)
+	if !ok {
+		return nil
+	}
+	return raw.(*agent.Catalog)
+}
+
+// nativeCatalogRoster is the served roster as a catalog offers it: each
+// family with at least one offered tier, holding only those tiers.
+func nativeCatalogRoster(cat *agent.Catalog) []agynative.Family {
+	var out []agynative.Family
+	for _, f := range agynative.Families() {
+		var tiers []agynative.Tier
+		for _, t := range f.Tiers {
+			if cat.Offers(t.ID) != nil {
+				tiers = append(tiers, t)
+			}
+		}
+		if len(tiers) > 0 {
+			f.Tiers = tiers
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// NativeAccountModels lists the models of a native account for the admin
+// model pickers, in the Anthropic /v1/models shape: the served roster the
+// account's loaded catalog offers, or the whole roster while its catalog is
+// unknown (not loaded since the gateway started). No upstream call is made.
+func NativeAccountModels(accountID int64) []antigravity.ClaudeModel {
+	all := agynative.ClaudeModels()
+	cat := nativeIndexedCatalog(accountID)
+	if cat == nil {
+		return all
+	}
+	offered := map[string]bool{}
+	for _, f := range nativeCatalogRoster(cat) {
+		offered[f.ID] = true
+		for _, t := range f.Tiers {
+			offered[t.ID] = true
+		}
+	}
+	out := make([]antigravity.ClaudeModel, 0, len(offered))
+	for _, m := range all {
+		if offered[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // NativeForwardOption tunes one native forward.

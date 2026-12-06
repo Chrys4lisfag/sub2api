@@ -1118,9 +1118,7 @@ func (s *AccountTestService) routeAntigravityTest(c *gin.Context, account *Accou
 		if err != nil {
 			return s.sendErrorAndEnd(c, err.Error())
 		}
-		if result != nil && result.Text != "" {
-			s.sendEvent(c, TestEvent{Type: "content", Text: result.Text})
-		}
+		s.sendEvent(c, TestEvent{Type: "content", Text: result.Text})
 		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 		return nil
 	}

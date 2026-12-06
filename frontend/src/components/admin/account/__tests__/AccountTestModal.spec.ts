@@ -89,6 +89,11 @@ function mountModal(account: Record<string, unknown> = {
   })
 }
 
+// Reads the picker's selection from the mounted component instance.
+function selectedModelOf(vm: unknown): unknown {
+  return vm && typeof vm === 'object' && 'selectedModelId' in vm ? vm.selectedModelId : undefined
+}
+
 describe('AccountTestModal', () => {
   beforeEach(() => {
     getAvailableModels.mockResolvedValue([
@@ -126,20 +131,40 @@ describe('AccountTestModal', () => {
     vi.restoreAllMocks()
   })
 
-  it('Antigravity Native 测试模型选择器只显示五个家族及其档位并默认选中 gemini-4-neon', async () => {
+  it('Antigravity Native 测试模型选择器只显示账号目录提供的家族及档位（按名册顺序）', async () => {
     getAvailableModels.mockResolvedValueOnce([
       { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash' },
-      { id: 'claude-sonnet-5-5-high', display_name: 'Claude Sonnet 5.5 High' },
-      { id: 'gemini-4-argon', display_name: 'Gemini 4 Argon' },
-      { id: 'gpt-oss-120b-medium', display_name: 'GPT OSS 120B' },
-      { id: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen XHigh' },
+      { id: 'gemini-4-hydrogen-xhigh', display_name: 'Gemini 4 Hydrogen (XHigh)' },
+      { id: 'gemini-4-hydrogen', display_name: 'Gemini 4 Hydrogen' },
+      { id: 'gemini-4-hydrogen-low', display_name: 'Gemini 4 Hydrogen (Low)' },
       { id: 'claude-opus-5-5', display_name: 'Claude Opus 5.5' },
-      { id: 'gemini-4-carbon', display_name: 'Gemini 4 Carbon' },
-      { id: 'gemini-4-neon-low', display_name: 'Gemini 4 Neon Low' },
-      { id: 'gemini-4-neon', display_name: 'Gemini 4 Neon' }
+      { id: 'claude-opus-5-5-high', display_name: 'Claude Opus 5.5 (High)' }
     ])
     const wrapper = mountModal({
       id: 43,
+      name: 'Antigravity Native',
+      platform: 'antigravity_native',
+      type: 'oauth',
+      status: 'active'
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    const modelIDs = wrapper.findAll('[data-model-id]').map((node) => node.attributes('data-model-id'))
+    expect(modelIDs).toEqual([
+      'gemini-4-hydrogen', 'gemini-4-hydrogen-low', 'gemini-4-hydrogen-xhigh',
+      'claude-opus-5-5', 'claude-opus-5-5-high'
+    ])
+    expect(selectedModelOf(wrapper.vm)).toBe('gemini-4-hydrogen')
+  })
+
+  it('Antigravity Native 目录未知时显示完整名册并默认选中 gemini-4-neon', async () => {
+    getAvailableModels.mockResolvedValueOnce([
+      { id: 'gemini-3.8-flash', display_name: 'Gemini 3.8 Flash' },
+      { id: 'gpt-oss-120b-medium', display_name: 'GPT OSS 120B' }
+    ])
+    const wrapper = mountModal({
+      id: 44,
       name: 'Antigravity Native',
       platform: 'antigravity_native',
       type: 'oauth',
@@ -156,7 +181,7 @@ describe('AccountTestModal', () => {
       'claude-opus-5-5', 'claude-opus-5-5-low', 'claude-opus-5-5-medium', 'claude-opus-5-5-high',
       'claude-sonnet-5-5', 'claude-sonnet-5-5-low', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-high'
     ])
-    expect((wrapper.vm as any).selectedModelId).toBe('gemini-4-neon')
+    expect(selectedModelOf(wrapper.vm)).toBe('gemini-4-neon')
   })
 
   it('gemini 图片模型测试会携带提示词并渲染图片预览', async () => {

@@ -39,7 +39,8 @@ type nativeFake struct {
 	mu       sync.Mutex
 	calls    []nativeCall
 	catalogs map[string]string // access token -> fetchAvailableModels answer
-	stream   string            // SSE body of streamGenerateContent
+	stream   string            // body of streamGenerateContent (SSE when 200)
+	status   int               // HTTP status of streamGenerateContent, 200 when 0
 	project  string            // project loadCodeAssist names, none when empty
 }
 
@@ -70,6 +71,7 @@ func newNativeFake(t *testing.T) *nativeFake {
 		f.calls = append(f.calls, nativeCall{label, token, r.URL.RawQuery, string(body)})
 		catalog := f.catalogs[token]
 		stream := f.stream
+		status := f.status
 		f.mu.Unlock()
 		switch label {
 		case "userinfo":
@@ -90,6 +92,12 @@ func newNativeFake(t *testing.T) *nativeFake {
 			}
 			_, _ = w.Write([]byte(catalog))
 		case "streamGenerateContent":
+			if status != 0 && status != http.StatusOK {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(stream))
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = w.Write([]byte(stream))
 		default:

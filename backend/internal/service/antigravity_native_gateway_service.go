@@ -2263,16 +2263,10 @@ func (s *AntigravityNativeGatewayService) FetchUpstreamModels(ctx context.Contex
 		return nil, fmt.Errorf("native fetch models: upstream: fetchAvailableModels failed")
 	}
 	var out []string
-	for _, f := range agynative.Families() {
-		var offered []string
+	for _, f := range nativeCatalogRoster(acct.catalog) {
+		out = append(out, f.ID)
 		for _, t := range f.Tiers {
-			if acct.catalog.Offers(t.ID) != nil {
-				offered = append(offered, t.ID)
-			}
-		}
-		if len(offered) > 0 {
-			out = append(out, f.ID)
-			out = append(out, offered...)
+			out = append(out, t.ID)
 		}
 	}
 	return out, nil
@@ -2285,10 +2279,15 @@ func (s *AntigravityNativeGatewayService) FetchUpstreamModels(ctx context.Contex
 // ────────────────────────────────────────────────────────────────────────────
 
 // TestConnection sends a minimal one-off prompt (no system prompt: agy's own
-// identity is sent) and returns the first candidate's text.
+// identity is sent) the way client traffic goes out: the account's bootstrap,
+// its catalog's SKU and the agent envelope.
 //
-// Returns a TestConnectionResult with .Text == the model output and
-// .MappedModel == the wire model the request actually used.
+// It returns the answer text (.Text, never empty) and the wire model used
+// (.MappedModel). Every other outcome is an error worded for the admin
+// dialog: the model not offered to the account (catalog miss, upstream 404
+// NOT_FOUND or the retired-model notice), any other upstream status, an
+// error event, or an answer without text. A 403 asking for verification or
+// reporting a TOS violation comes back as a structured result instead.
 func (s *AntigravityNativeGatewayService) TestConnection(
 	ctx context.Context,
 	account *Account,
@@ -2318,15 +2317,15 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 	acct, sku, err := s.prepareNativeGeneration(ctx, account, cli, proxyURL, wireModel, false)
 	if err != nil {
 		var failover *UpstreamFailoverError
-		if errors.As(err, &failover) {
-			return &TestConnectionResult{MappedModel: wireModel, ErrorMessage: "this account's model catalog does not offer " + wireModel}, nil
+		if errors.As(err, &failover) && failover.Kind == FailoverKindModelUnavailable {
+			return nil, nativeTestModelUnavailable(modelID, "its model catalog does not offer "+wireModel, nativeIndexedCatalog(account.ID))
 		}
 		return nil, err
 	}
 
 	userPrompt := strings.TrimSpace(prompt)
 	if userPrompt == "" {
-		userPrompt = "ping"
+		userPrompt = defaultGeminiTextTestPrompt
 	}
 	innerBody, _ := json.Marshal(map[string]any{
 		"contents": []any{map[string]any{
@@ -2347,55 +2346,132 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 	if resp.StatusCode != http.StatusOK {
 		rawBody, _ := io.ReadAll(resp.Body)
 		logNativeUpstreamError(ctx, account.ID, modelID, wireModel, "streamGenerateContent", true, resp.StatusCode, resp.Header, rawBody, envelope)
-		upstreamMsg := extractAgyErrorMessage(rawBody)
+		upstreamMsg := nativeTestUpstreamDetail(resp.StatusCode, rawBody)
 		if resp.StatusCode == http.StatusForbidden {
 			fbType := classifyForbiddenType(string(rawBody))
 			result := &TestConnectionResult{
 				MappedModel:  wireModel,
-				ErrorMessage: upstreamMsg,
+				ErrorMessage: extractAgyErrorMessage(rawBody),
 			}
 			if fbType == forbiddenTypeValidation {
 				result.NeedsVerify = true
 				result.ValidationURL = extractValidationURL(string(rawBody))
-				s.pauseAccountForValidation(ctx, account, upstreamMsg, rawBody, result.ValidationURL)
+				s.pauseAccountForValidation(ctx, account, result.ErrorMessage, rawBody, result.ValidationURL)
 				return result, nil
 			}
 			if fbType == forbiddenTypeViolation {
 				result.IsBanned = true
-				s.pauseAccountForViolation(ctx, account, upstreamMsg, rawBody)
+				s.pauseAccountForViolation(ctx, account, result.ErrorMessage, rawBody)
 				return result, nil
 			}
-			// Generic 403 — surface the upstream message verbatim.
-			return result, fmt.Errorf("native test: %s", upstreamMsg)
+			return result, nativeTestFail("Upstream returned HTTP 403: %s", upstreamMsg)
 		}
 		if nativeUpstreamModelNotFound(resp.StatusCode, rawBody) {
 			s.modelAvailability.markUnavailable(account.ID, wireModel, time.Now())
+			return nil, nativeTestModelUnavailable(modelID, "upstream answered HTTP 404 "+upstreamMsg, nativeIndexedCatalog(account.ID))
 		}
-		return nil, fmt.Errorf("native test: antigravity api %d: %s", resp.StatusCode, upstreamMsg)
+		return nil, nativeTestFail("Upstream returned HTTP %d: %s", resp.StatusCode, upstreamMsg)
 	}
 
 	rawBody, err := readNativeStream(resp)
 	if err != nil {
-		return nil, fmt.Errorf("native test: read stream: %w", err)
+		return nil, nativeTestFail("Reading the upstream stream failed: %v", err)
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return nil, nativeTestFail("Upstream returned HTTP 200 with an empty stream (no events)")
+	}
+	// An error event that arrived before any candidate.
+	if gjson.GetBytes(rawBody, "error").Exists() {
+		code := int(gjson.GetBytes(rawBody, "error.code").Int())
+		upstreamMsg := nativeTestUpstreamDetail(code, rawBody)
+		if nativeUpstreamModelNotFound(code, rawBody) {
+			return nil, nativeTestModelUnavailable(modelID, "upstream answered 404 "+upstreamMsg, nativeIndexedCatalog(account.ID))
+		}
+		return nil, nativeTestFail("Upstream stream returned an error: %s", upstreamMsg)
 	}
 	var parsed types.Response
 	if err := json.Unmarshal(rawBody, &parsed); err != nil {
-		return nil, fmt.Errorf("native test: decode: %w", err)
+		return nil, nativeTestFail("Upstream answer could not be decoded: %v", err)
 	}
-	text := extractTextFromAgyResponse(&parsed)
+	text := extractAnswerTextFromAgyResponse(&parsed)
+	finishReason := responseFirstFinishReason(&parsed)
 	slog.InfoContext(ctx, "native test connection probe",
 		"account_id", account.ID,
 		"public_model", modelID,
 		"wire_model", wireModel,
 		"text_len", len(text),
 		"candidates", responseCandidateCount(&parsed),
-		"finish_reason", responseFirstFinishReason(&parsed),
+		"finish_reason", finishReason,
 		"parts_summary", responsePartsSummary(&parsed),
 	)
+	if strings.TrimSpace(text) == "" {
+		if finishReason == "" {
+			finishReason = "none"
+		}
+		return nil, nativeTestFail("Upstream returned no answer text (HTTP 200, finishReason %s, %s)", finishReason, responsePartsSummary(&parsed))
+	}
+	if nativeRetiredModelNotice(text) {
+		return nil, nativeTestModelUnavailable(modelID, fmt.Sprintf("upstream answered %q", strings.TrimSpace(text)), nativeIndexedCatalog(account.ID))
+	}
 	return &TestConnectionResult{
 		Text:        text,
 		MappedModel: wireModel,
 	}, nil
+}
+
+// nativeTestError is an account-test verdict worded for the admin dialog.
+type nativeTestError struct{ msg string }
+
+func (e *nativeTestError) Error() string { return e.msg }
+
+func nativeTestFail(format string, args ...any) error {
+	return &nativeTestError{msg: fmt.Sprintf(format, args...)}
+}
+
+// nativeTestModelUnavailable is the account test's verdict for a model the
+// account does not offer; it lists the families the account's catalog offers
+// when the catalog is known.
+func nativeTestModelUnavailable(model, reason string, cat *agent.Catalog) error {
+	msg := fmt.Sprintf("Model %s is not available on this account: %s", model, strings.TrimSuffix(reason, "."))
+	if cat != nil {
+		var families []string
+		for _, f := range nativeCatalogRoster(cat) {
+			families = append(families, f.ID)
+		}
+		if len(families) == 0 {
+			msg += ". This account's model catalog offers none of the served models"
+		} else {
+			msg += ". Models in this account's catalog: " + strings.Join(families, ", ")
+		}
+	}
+	return &nativeTestError{msg: msg}
+}
+
+// nativeTestUpstreamDetail is an upstream error body as one readable line:
+// google.rpc status and message when present, else the body's start, else
+// the HTTP status text.
+func nativeTestUpstreamDetail(status int, raw []byte) string {
+	if msg := extractAgyErrorMessage(raw); msg != "" {
+		return msg
+	}
+	if body := strings.TrimSpace(string(raw)); body != "" {
+		const limit = 300
+		if r := []rune(body); len(r) > limit {
+			body = string(r[:limit]) + "…"
+		}
+		return body
+	}
+	if text := http.StatusText(status); text != "" {
+		return text
+	}
+	return "empty body"
+}
+
+// nativeRetiredModelNotice recognizes upstream's retired-model answer: HTTP
+// 200 whose text is "<Model> is no longer available. Please switch to …"
+// (see AGENT/agy-gemini-protocol-and-replay-plan.md, rolling retirement).
+func nativeRetiredModelNotice(text string) bool {
+	return strings.Contains(strings.ToLower(text), " is no longer available")
 }
 
 func (s *AntigravityNativeGatewayService) setAccountErrorIfCurrent(ctx context.Context, account *Account, message string) (bool, error) {
@@ -2593,31 +2669,20 @@ func extractAgyErrorMessage(rawBody []byte) string {
 	return env.Error.Message
 }
 
-// extractTextFromAgyResponse returns the concatenated text of every Part
-// in the first candidate. Thought parts are included only when no other
-// text is found, so a candidate that contains nothing but a thought
-// signature still surfaces something readable rather than an empty box.
-func extractTextFromAgyResponse(resp *types.Response) string {
+// extractAnswerTextFromAgyResponse returns the concatenated answer text of
+// the first candidate; thought parts are not an answer and are left out.
+func extractAnswerTextFromAgyResponse(resp *types.Response) string {
 	if resp == nil || len(resp.Response.Candidates) == 0 {
 		return ""
 	}
-	parts := resp.Response.Candidates[0].Content.Parts
-	var realText strings.Builder
-	var thoughtText strings.Builder
-	for _, p := range parts {
-		if p.Text == "" {
+	var text strings.Builder
+	for _, p := range resp.Response.Candidates[0].Content.Parts {
+		if p.Thought || p.Text == "" {
 			continue
 		}
-		if p.Thought {
-			_, _ = thoughtText.WriteString(p.Text)
-			continue
-		}
-		_, _ = realText.WriteString(p.Text)
+		_, _ = text.WriteString(p.Text)
 	}
-	if realText.Len() > 0 {
-		return realText.String()
-	}
-	return thoughtText.String()
+	return text.String()
 }
 
 // responseCandidateCount returns len(candidates) for log diagnostics.
