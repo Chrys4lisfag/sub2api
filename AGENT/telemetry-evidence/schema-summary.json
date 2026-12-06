@@ -1,0 +1,11 @@
+{
+ "wire_envelope": "LogRequest{1=request{1=log_source_name,3=client{3=os,6=version,10=product}},2=log_source,3=log_events,4=request_time_ms}",
+ "log_event": "{1=event_time_ms,6=source_extension,11=qtime}",
+ "log_sources": {
+  "327": "frameworks.client.logging.proto.ClientLogEvent{2=metadata{2=client_info{4=application_name,5=application_version_name}},3=log_record{1=event_id,2=thread_name,3=level,4=source_class_name,5=source_method_name,6=message,13=line_number,14=file_name},18=desktop_metric_extension{installation_id}}",
+  "2747": "JetskiTelemetryExtension{16=ide_name,17=ide_version,18=os,19=arch,22=user_tier_id,23=user_tags,24=is_redacted,25=region_code,27=product_name,31=outer_app_version,34=host_identifier,35=enabled_labs_features,36=experiment_config,20=hashed_gaia_id,2=cortex_execution_metadata,3=cortex_generator_metadata,4=command_usage_metadata,5=completions_metadata,6=analytics_event_metadata,7=feedback_metadata,8=read_url_content_metadata,9=trajectory_segment_analytics_metadata,10=trajectory_segment_events_metadata,11=cortex_trajectory,12=cortex_trajectory_step,13=state_initialization_data,14=cortex_metrics,15=error_trace_metadata,26=observability_data,28=battle_mode_metadata,29=rpc_metadata,30=monitor_signal,32=input_completion,33=input_completion_feedback,37=remote_control_event,38=hook_execution,39=remote_agent_event,40=remote_agent_vm_event,41=trusted_cli_decision,42=latency_profile,43=sandbox_proxy_summary}",
+  "2992": "LogEvent.6=ClearcutGolangClientTelemetry{10=ClearcutGolangTelemetryWindow{10=logger_id,11=sequence_number,12=log_source,13=window_start_time_ms,14=window_end_time_ms,15=num_records_logged,16=GolangTelemetryUpload{10=upload_start_time_ms,11=events_attempted,12=http_status,13=events_uploaded,18=events_removed_from_buffer,19=upload_end_time_ms,20=upload_payload_size_bytes,21=http_request_content_bytes,22=upload_result,24=is_final},17=is_final}}"
+ },
+ "hook_execution": "{1=hook_type,2=hook_name,3=hook_source,4=outcome,5=duration_ms,6=started_at_micros,7=trajectory_id,8=execution_id,9=hook_seq,10=metadata_index,11=step_index,12=result}",
+ "note": "full decoded payloads (with ids) live in %LOCALAPPDATA%/agy-private-evidence; do not publish them"
+}

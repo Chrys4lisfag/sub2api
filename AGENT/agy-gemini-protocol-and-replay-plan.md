@@ -2373,3 +2373,86 @@ exclusion and failover, retired-model 404, system reshape, static-roster fallbac
   agy's seven scopes and the accounts to be signed in again.
 - Not caused by this release: `Calculate cost failed: pricing not found for model:
   gemini-4-neon-low` (no pricing rows for explicit tier ids; cost recorded as 0).
+
+## agy 1.5.25 Clearcut telemetry: full pipeline (captured + reversed, 2026-12-06)
+
+Method and provenance: payloads are the five `play.googleapis.com/log` bodies of the MITM session capture
+of `agy.exe` 1.5.25 (sha256 `c6b97f2e…e954`, cl 1036773067, the same session as the request-sequence
+capture). Schemas were not guessed: the embedded Go `FileDescriptorProto` blobs were located in
+`.rdata` (each is prefixed by `0A <len>` before its `.proto` filename literal) and parsed as raw wire to get
+exact field numbers for `frameworks.client.logging.proto.*`, `devtools.jetski.telemetry.*` and the
+playlog envelope. Full decoded payloads (with ids) are NOT in this repo; they live in the ACL-private
+evidence root (`agy-1525-*.json`). Published here: field numbers, names, and structure only.
+
+Endpoint: `POST https://play.googleapis.com/log` (HTTP/2, `Content-Type: application/octet-stream`,
+UA `Go-http-client/2.0`, gzip when >~1 KB, **authenticated with the account bearer token**).
+Envelope for every payload: `wireless_android_play_playlog.LogRequest`:
+
+| field | name | value seen |
+|---|---|---|
+| 1 | client_info (ClientInfo) | {1=client_type=16, 3=client({3=os, 6=version, 10=product})} |
+| 2 | log_source | 327 (frameworks client logging), 2747 (jetski), 2992 (Go client telemetry) |
+| 3 | log_events | repeated LogEvent (one per record; batches of 15-27) |
+| 4 | request_time_ms (store time) | wall clock |
+| 6 | log_source_name | present on some payloads |
+
+`LogEvent`: 1=event_time_ms, 6=source_extension (the payload-specific schema below), 11=event_code, 4=store (request time ms).
+
+### Schema 1: log_source 327 - `frameworks.client.logging.proto.ClientLogEvent`
+App-level log lines (the binary's own logger, e.g. MCP server init errors).
+`ClientLogEvent`: 2=metadata(ClientEventMetadata{2=client_info{4=application_name,5=application_version_name},6=release_type}),
+3=log_record(LogRecordProto: 1=event_id, 2=thread_name, 3=level, 4=source_class_name, 5=source_method_name, 6=message,
+13=line_number, 14=file_name), 18=desktop_metric_extension (contains the installation UUID).
+Sample seen: source_class_name=MCP_SERVER_INIT_ERROR, thread=main, level=1000, message="[REDACTED] MCP_SERVER_INIT_ERROR" -
+**the CLI's own sanitizer redacts the message text; the logger itself is privacy-filtered.**
+
+### Schema 2: log_source 2747 - jetski agent telemetry (`JetskiTelemetryExtension`)
+This is the main channel. Every LogEvent.source_extension carries:
+- Common envelope fields: 16=ide_name(antigravity), 17=ide_version(1.5.25), 18=os(windows), 19=arch(amd64),
+  22=user_tier_id(g1-ultra-lite-tier), 25=region_code(NL), 27=product_name(cli), 24=is_redacted, 31=outer_app_version,
+  34=host_identifier, 35=enabled_labs_features, 36=experiment_config, 20=hashed_gaia_id (account identity!).
+- One event body chosen from 26 typed extensions (field numbers from the embedded FileDescriptorProto of
+  `devtools/jetski/telemetry/telemetry.proto`):
+  2=cortex_execution_metadata, 3=cortex_generator_metadata, 4=command_usage_metadata, 5=completions_metadata,
+  6=analytics_event_metadata, 7=feedback_metadata, 8=read_url_content_metadata, 9=trajectory_segment_analytics_metadata,
+  10=trajectory_segment_events_metadata, 11=cortex_trajectory, 12=cortex_trajectory_step, 13=state_initialization_data,
+  14=cortex_metrics, 15=error_trace_metadata, 26=observability_data, 28=battle_mode_metadata, 29=rpc_metadata,
+  30=monitor_signal, 32=input_completion, 33=input_completion_feedback, 37=remote_control_event, 38=hook_execution,
+  39=remote_agent_event, 40=remote_agent_vm_event, 41=trusted_cli_decision, 42=latency_profile, 43=sandbox_proxy_summary.
+
+Observed event families during ONE prompt with a tool call (the client's own work, not the model's answer):
+
+| extension | what it carries | concrete values from the capture |
+|---|---|---|
+| analytics_event_metadata(6) | named product events: event_type + key-value args (2=extra key/value list) + experiments | `startup_completed`, `hub_store_load_succeeded` (+installation_id), `LS_BINARY_STARTUP` (+29 region timings ms), `summaries_reconciled` (cached=224), `model_config_overrides` (gemini_route_active=false), `env_overrides`, `print_mode_invoked`, `summary_store_json_vs_sqlite`, `summary_store_perf`, `time_to_first_token` (model=`gemini-4-neon-low`, duration_ms=8470, executionMode=headless, surface=cli) |
+| cortex_execution_metadata(2) | per execution (one user turn): execution_id (UUID), cascade_id, trajectory_id, cascade_config (the FULL generator/cascade config incl. max output tokens 262144, available command allowlist `head,tail,mkdir,cd,cp,mv...`, powershell, workspace limits, model enums, thinking level), termination_reason, mendel_experiment_ids | execution_id=<uuid>, cascade_id=<uuid>; sent at trajectory end with the whole cascade config |
+| cortex_generator_metadata(3) | per model call: trajectory_id, cascade_id, generator_metadata (per-request config snapshot), metadata_index | two per turn (one per model call), includes redacted config blobs |
+| cortex_trajectory_step(12) | per step: reference{1=step index, 4=kind, 5=step data}, trajectory_id, execution_id, metadata_index, parent_references, root_conversation_id; step data carries prompt/response token counts (1=prompt_tokens, 2=thought tokens, 3=output tokens, 5=cached tokens, 6=?), response_id (the upstream SSE responseId), sessionId (signed int64, the same value as the generate envelope), finish/timing timestamps (start 26=span timings), tool call references (call id, name, and args) | two steps: turn 1 (user->tool) and turn 2 |
+| hook_execution(38) | every hook run: hook_type (pre_tool/post_tool/pre_invocation/post_invocation/stop), hook_name (builtin: `battle_mode_tool_args`, `chain_check`, `message_continue_check`, `terminal_step_check`, `max_generator_invocations_check`, `content_filter_check`, `force_invocation`, `empty_output_continuation_check`, `no_tool_call_check`, `message_delivery`, `context_summary`, `goal_stop`, `idle_subagent_guard`, `swarm_park_guard`; customization: user customization hooks), hook_source (builtin/customization), outcome (success/ask), duration_ms, started_at_micros, trajectory_id, execution_id, hook_seq, metadata_index, step_index, result | 16-20 events per turn; the stop-hook chain reports `EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL` |
+| error_trace_metadata(15) | error traces | `MCP_SERVER_INIT_ERROR` |
+| cortex_metrics(14), observability_data(26), rpc_metadata(29), monitor_signal(30), latency_profile(42) | declared in the schema but not present in this short session | - |
+
+### Schema 3: log_source 2992 - `ClearcutGolangClientTelemetry` (in LogEvent field 6; window in its field 10)
+The Go Clearcut client's own health telemetry about the uploads: 10=logger_id (random int64),
+11=sequence_number, 12=log_source(2747), 13=window_start_time_ms, 14=window_end_time_ms, 15=num_records_logged(66),
+16=repeated GolangTelemetryUpload {10=upload_start_time_ms, 11=events_attempted, 12=http_status,
+13=events_uploaded, 18=events_removed_from_buffer, 19=upload_end_time_ms, 20=upload_payload_size_bytes,
+21=http_request_content_bytes, 22=upload_result(1=success), 24=is_final}, 17=is_final.
+This is how the server can verify that uploads actually succeeded - a missing window is a missing-upload signal.
+
+### Pipeline (per prompt)
+1. Start-up: batch of 15 `analytics_event_metadata` events (store loads, LS startup timings, reconciles, model config).
+2. First model call: `time_to_first_token` analytics event (duration, model id incl. tier, execution mode, surface).
+3. During the turn: `hook_execution` for every hook (pre_tool, post_tool, pre/post_invocation, stop chain) - dozens.
+4. After each model call: `cortex_trajectory_step` with token counts, the upstream responseId, the signed int64
+   sessionId (matches the generate envelope), tool call args and timing spans; `cortex_generator_metadata` snapshot.
+5. At execution end: `cortex_execution_metadata` with the full cascade config.
+6. At window end: `ClearcutGolangTelemetryWindow` (log_source 2992) reporting per-upload sizes, event counts, HTTP status and upload result (all three uploads: HTTP 200, result=success).
+
+### What this means for the relay / gateway
+The telemetry is the strongest organic-activity signal: it contains the upstream `responseId` of EVERY served answer
+(the per-answer response ids), token counts, the signed sessionId and the tool args of each step. A client that
+generates but never logs leaves every responseId orphaned server-side. Faithfully faking it would require: correct
+installation_id + hashed_gaia_id + logger_id, real per-hook timings for hooks the relay does not even run, the cascade
+config of the real CLI, and a matching upload-window record; a wrong value in any cross-checkable field
+(responseId, sessionId, execution/cascade ids) is a stronger signal than absence.
