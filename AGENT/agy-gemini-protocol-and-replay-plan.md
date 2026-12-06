@@ -2390,13 +2390,16 @@ Envelope for every payload: `wireless_android_play_playlog.LogRequest`:
 
 | field | name | value seen |
 |---|---|---|
-| 1 | client_info (ClientInfo) | {1=client_type=16, 3=client({3=os, 6=version, 10=product})} |
-| 2 | log_source | 327 (frameworks client logging), 2747 (jetski), 2992 (Go client telemetry) |
-| 3 | log_events | repeated LogEvent (one per record; batches of 15-27) |
-| 4 | request_time_ms (store time) | wall clock |
-| 6 | log_source_name | present on some payloads |
+| 1 | client_info (ClientInfo) | {1=client_type (enum; 16 seen), 3=client({3=os, 6=version, 10=product})} |
+| 2 | log_source | 327 CLIENT_LOGGING_PROD, 2747 JETSKI, 2992 CLEARCUT_GOLANG_METALOG (names from the embedded LogSource enum) |
+| 3 | log_event | repeated LogEvent (batches of 15-27) |
+| 4 | request_time_ms | wall clock |
+| 6 | log_source_name | optional string |
 
-`LogEvent`: 1=event_time_ms, 6=source_extension (the payload-specific schema below), 11=event_code, 4=store (request time ms).
+`LogEvent` (exact, from the embedded clientanalytics descriptor): 1=event_time_ms, 2=tag, 3=value, 4=store,
+6=source_extension, 7=exp, 9=app_usage_1p, 10=is_user_initiated, 11=event_code, 12=event_flow_id, 14=test_id,
+15=timezone_offset_seconds, 16=experiment_ids, 17=event_uptime_ms, 18=client_ve, 21=sequence_position, 26=component_id.
+The observed per-event numbers: 1=event_time_ms, 6=source_extension, 11=event_code (the small ints 1/2/5/11/14/37 - **not** a quality class).
 
 ### Schema 1: log_source 327 - `frameworks.client.logging.proto.ClientLogEvent`
 App-level log lines (the binary's own logger, e.g. MCP server init errors).
@@ -2433,11 +2436,14 @@ Observed event families during ONE prompt with a tool call (the client's own wor
 | cortex_metrics(14), observability_data(26), rpc_metadata(29), monitor_signal(30), latency_profile(42) | declared in the schema but not present in this short session | - |
 
 ### Schema 3: log_source 2992 - `ClearcutGolangClientTelemetry` (in LogEvent field 6; window in its field 10)
-The Go Clearcut client's own health telemetry about the uploads: 10=logger_id (random int64),
+`LogEvent.source_extension` (6) = `ClearcutGolangClientTelemetry` {10=telemetry_windows}. Each window is
+`ClearcutGolangTelemetryWindow`: 10=logger_id (random int64),
 11=sequence_number, 12=log_source(2747), 13=window_start_time_ms, 14=window_end_time_ms, 15=num_records_logged(66),
 16=repeated GolangTelemetryUpload {10=upload_start_time_ms, 11=events_attempted, 12=http_status,
-13=events_uploaded, 18=events_removed_from_buffer, 19=upload_end_time_ms, 20=upload_payload_size_bytes,
-21=http_request_content_bytes, 22=upload_result(1=success), 24=is_final}, 17=is_final.
+13=events_uploaded, 14=dropped_by_serialization, 15=dropped_by_not_success_not_retryable,
+16=dropped_by_read_failure, 17=dropped_by_deserialization, 18=events_removed_from_buffer,
+19=upload_end_time_ms, 20=upload_payload_size_bytes, 21=http_request_content_bytes,
+22=upload_result (enum, 1=success), 23=events_backlogged, 24=is_final, 25=upload_debug_details}, 17=is_final.
 This is how the server can verify that uploads actually succeeded - a missing window is a missing-upload signal.
 
 ### Pipeline (per prompt)
@@ -2456,3 +2462,19 @@ generates but never logs leaves every responseId orphaned server-side. Faithfull
 installation_id + hashed_gaia_id + logger_id, real per-hook timings for hooks the relay does not even run, the cascade
 config of the real CLI, and a matching upload-window record; a wrong value in any cross-checkable field
 (responseId, sessionId, execution/cascade ids) is a stronger signal than absence.
+
+### Where each part is filled (symbol-level population map)
+
+| event / record | filled by | evidence |
+|---|---|---|
+| Clearcut uploads, batching, window record | the Go Clearcut logger loop (`wireless_android_play_playlog` client, `clearcut_go_client_telemetry` types; `handleUpstreamClearcutForwarding`, `isClearcutTarget`) | embedded descriptors + symbols; window written at flush time with one `GolangTelemetryUpload` per POST |
+| `ClientLogEvent` (327) | the CLI's own structured logger (telemetryclient/`AntigravitySyslog_*` path; the CLI redacts message text before it reaches here) | payload 17: log_record with class/method/message, self-redacted |
+| `analytics_event_metadata` events | `CompositeTelemetryClient.RecordAnalyticsEventString` / `AntigravityClient_RecordAnalyticsEventString` call sites: hub/settings stores (`hub_store_load_*`, `summary_store_*`), LS startup (`LS_BINARY_STARTUP`), model config resolution (`model_config_overrides`), per-call metrics (`time_to_first_token`) | event names match the subsystems' own strings; setter symbols present |
+| `hook_execution` | the hook runner (one event per hook run, builtin chain + customizations, incl. outcome/duration/seq) | captured per-hook events in order of execution |
+| `cortex_trajectory_step` | the trajectory/step writer (gemini_coder Step references; step data holds the upstream responseId, signed sessionId, token counts, tool call refs) | captured steps reference the same ids as the generate envelope |
+| `cortex_generator_metadata` / `cortex_execution_metadata` | the cascade executor (per-call config snapshot; full cascade config + termination reason at execution end) | captured at model-call and execution boundaries |
+| account-scoped fields (20=hashed_gaia_id, 22=user_tier_id, 25=region_code, 34=host_identifier) | added by the telemetry client's common-headers layer from account/tier state | present on every 2747 event |
+
+Out of scope here and NOT captured/verified: the language-server / CodeAssist forwarding path
+(`CodeAssistClient.SendBAICTelemetry`, `handleUpstreamClearcutForwarding`) - a play.googleapis.com-only capture
+cannot prove those channels silent; the capture window showed no such call, but absence is scoped to it.
