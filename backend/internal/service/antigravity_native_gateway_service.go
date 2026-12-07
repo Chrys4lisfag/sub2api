@@ -87,7 +87,7 @@ func NewAntigravityNativeGatewayService(
 	chatHistoryLog *ChatHistoryLogService,
 	usageCache *UsageCache,
 ) *AntigravityNativeGatewayService {
-	return &AntigravityNativeGatewayService{
+	s := &AntigravityNativeGatewayService{
 		accountRepo:    accountRepo,
 		proxyRepo:      proxyRepo,
 		oauthService:   oauthService,
@@ -97,6 +97,11 @@ func NewAntigravityNativeGatewayService(
 		clientCache:    map[int64]*nativeCacheEntry{},
 		agent:          newNativeAgent(),
 	}
+	// Telemetry observation of every generation the agent sends. The hook
+	// returns per-request state send owns; nothing is shared. Off (or a
+	// failure inside) yields nil and the generation runs untouched.
+	s.agent.beginTelemetry = s.beginNativeTelemetryTurn
+	return s
 }
 
 // Invalidate drops the cached client and the agent state (bootstrap, catalog,
@@ -281,7 +286,7 @@ type nativeGenerateFunc func(ctx context.Context, body []byte) ([]byte, error)
 
 func (s *AntigravityNativeGatewayService) nativeGenerator(cli *api.Client, acct *nativeAccount, sku *agent.SKU, convKey string) nativeGenerateFunc {
 	return func(ctx context.Context, body []byte) ([]byte, error) {
-		resp, _, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
+		resp, _, tcall, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
 		if err != nil {
 			return nil, err
 		}
@@ -296,7 +301,7 @@ func (s *AntigravityNativeGatewayService) nativeGenerator(cli *api.Client, acct 
 				RetryableOnSameAccount: false,
 			}
 		}
-		return readNativeStream(resp)
+		return readNativeStream(s.telemetryResponse(resp, tcall))
 	}
 }
 
@@ -545,8 +550,13 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 			slog.String("err", loopErr.Error()))
 	}
 
+	// Arm the play uploader with THIS account's token + proxy, then send:
+	// the telemetry observation starts inside send, with the ids the
+	// envelope carries.
+	s.armNativeTelemetryUploader(ctx, acct, cli, proxyURL)
+	s.nativeTelemetryStartupBatch(acct)
 	startTime := time.Now()
-	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
+	resp, envelope, tcall, err := s.agent.send(ctx, cli, acct, sku, body, convKey)
 	if err != nil {
 		var reqErr *nativeRequestError
 		if errors.As(err, &reqErr) {
@@ -640,10 +650,10 @@ func (s *AntigravityNativeGatewayService) ForwardGemini(
 	}
 
 	if stream {
-		return s.streamGeminiToClient(ctx, c, account.ID, resp, startTime, originalModel, wireModel, toolReport)
+		return s.streamGeminiToClient(ctx, c, account.ID, s.telemetryResponse(resp, tcall), startTime, originalModel, wireModel, toolReport)
 	}
 	// agy only streams; a non-streaming client gets the stream read whole.
-	raw, readErr := readNativeStream(resp)
+	raw, readErr := readNativeStream(s.telemetryResponse(resp, tcall))
 	if readErr != nil {
 		return nil, nativeUnreadableBodyError()
 	}
@@ -2333,7 +2343,9 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 			"parts": []any{map[string]any{"text": userPrompt}},
 		}},
 	})
-	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, innerBody, "")
+	s.armNativeTelemetryUploader(ctx, acct, cli, proxyURL)
+	s.nativeTelemetryStartupBatch(acct)
+	resp, envelope, tcall, err := s.agent.send(ctx, cli, acct, sku, innerBody, "")
 	if err != nil {
 		return nil, fmt.Errorf("native test: request: %w", err)
 	}
@@ -2373,7 +2385,7 @@ func (s *AntigravityNativeGatewayService) TestConnection(
 		return nil, nativeTestFail("Upstream returned HTTP %d: %s", resp.StatusCode, upstreamMsg)
 	}
 
-	rawBody, err := readNativeStream(resp)
+	rawBody, err := readNativeStream(s.telemetryResponse(resp, tcall))
 	if err != nil {
 		return nil, nativeTestFail("Reading the upstream stream failed: %v", err)
 	}

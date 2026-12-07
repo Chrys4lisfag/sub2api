@@ -57,6 +57,11 @@ type nativeAgent struct {
 	sessions *agent.Sessions
 	keys     sync.Map // accountID -> current account key
 	rotateMu sync.Mutex
+	// beginTelemetry starts the telemetry observation of one generation,
+	// with the ids the envelope just sent. Nil when telemetry is off. It
+	// returns per-request state the CALLER owns; nothing is stored here —
+	// concurrent generations must never share telemetry state.
+	beginTelemetry func(acct *nativeAccount, sku *agent.SKU, sess agent.Session) *nativeTelemetryCall
 }
 
 func newNativeAgent() *nativeAgent {
@@ -64,6 +69,9 @@ func newNativeAgent() *nativeAgent {
 	a.accounts = agent.NewAccounts(a.catalogs, noteNativeVersionRejection, func(format string, args ...any) {
 		slog.Warn("native agent: " + fmt.Sprintf(format, args...))
 	}, a.indexCatalog)
+	a.beginTelemetry = func(acct *nativeAccount, sku *agent.SKU, sess agent.Session) *nativeTelemetryCall {
+		return nil // replaced by the gateway service once telemetry is armed
+	}
 	return a
 }
 
@@ -390,31 +398,42 @@ func (e *nativeRequestError) Error() string { return "invalid request: " + e.err
 
 // send builds the agent envelope for a Gemini-shaped body, sends the
 // trajectory's ACL once and opens the upstream stream. It returns the
-// envelope sent (for diagnostics). A body that already is a v1internal
-// envelope is passed through unchanged apart from a retry's model.
-func (a *nativeAgent) send(ctx context.Context, cli *api.Client, acct *nativeAccount, sku *agent.SKU, body []byte, convKey string) (*http.Response, []byte, error) {
+// envelope sent (for diagnostics) and the telemetry observation started
+// for this attempt (nil when telemetry is off), so the caller can wrap the
+// response body with it. A body that already is a v1internal envelope is
+// passed through unchanged apart from a retry's model; it never starts a
+// telemetry turn (its conversation ids are the client's, not ours).
+func (a *nativeAgent) send(ctx context.Context, cli *api.Client, acct *nativeAccount, sku *agent.SKU, body []byte, convKey string) (*http.Response, []byte, *nativeTelemetryCall, error) {
 	var payload []byte
+	var tc *nativeTelemetryCall
 	if isPrebuiltNativeEnvelope(body) {
 		// Passed through as before the agent wire: only the leading unsigned
 		// function call of each model turn gets the skip sentinel.
 		signed, _ := EnsureGeminiNativeFunctionCallSignatures(body)
 		var err error
 		if payload, err = syncPrebuiltNativeEnvelope(signed, sku.ID); err != nil {
-			return nil, nil, &nativeRequestError{err}
+			return nil, nil, nil, &nativeRequestError{err}
 		}
 	} else {
 		req, err := agent.ParseRequest(body)
 		if err != nil {
-			return nil, nil, &nativeRequestError{err}
+			return nil, nil, nil, &nativeRequestError{err}
 		}
 		var sess agent.Session
 		if payload, sess, err = agent.BuildEnvelope(acct.project, sku, req, a.sessions, convKey); err != nil {
-			return nil, nil, &nativeRequestError{err}
+			return nil, nil, nil, &nativeRequestError{err}
 		}
 		a.accounts.WriteTrajectoryAcls(ctx, acct.caller, sess)
+		// Telemetry begins with the ids the envelope just sent — the whole
+		// point of the simulation — so it must start here, before the
+		// request leaves. beginTelemetry is nil when telemetry is off; each
+		// send owns its call, so concurrent generations never share state.
+		if a.beginTelemetry != nil {
+			tc = a.beginTelemetry(acct, sku, sess)
+		}
 	}
 	resp, err := cli.RawRequest(ctx, nativeStreamPath, payload)
-	return resp, payload, err
+	return resp, payload, tc, err
 }
 
 // conversationKeyFor is conversationKey for a Gemini-shaped body.

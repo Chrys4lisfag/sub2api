@@ -22,6 +22,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/web"
 	"github.com/koval/agymimic/fingerprint"
@@ -212,6 +213,11 @@ func runMainServer() {
 	if err := app.Server.Shutdown(ctx); err != nil {
 		log.Fatalf("Server forced to shutdown: %v", err)
 	}
+
+	// Final-flush every antigravity_native account's Clearcut uploader
+	// (2992 window record is_final=true) so a shutdown leaves no events
+	// behind. Bounded; never blocks the exit on a stalled play endpoint.
+	service.ShutdownNativeTelemetry(5 * time.Second)
 
 	log.Println("Server exited")
 }

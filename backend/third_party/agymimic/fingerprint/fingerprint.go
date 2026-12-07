@@ -106,6 +106,14 @@ func ForceRefresh() {
 	I.ForceRefreshFingerprint()
 }
 
+// AdvertisedVersion is the agy version currently advertised in the
+// User-Agent; AdvertisedPlatform the os_type/arch pair it names. Exposed so
+// sibling packages (the Clearcut telemetry) can echo the same identity.
+func AdvertisedVersion() string { return I.LatestAntigravityVersion() }
+
+// AdvertisedPlatform returns the advertised os_type / arch pair.
+func AdvertisedPlatform() (osType, arch string) { return I.UAPlatform() }
+
 // removeLeftoverBinaries deletes agy-*.bin downloads (~280 MB each) left in
 // dir by the full-binary fingerprinter this package replaced.
 func removeLeftoverBinaries(dir string, logf func(string, ...any)) {

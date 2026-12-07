@@ -72,6 +72,9 @@ type AccountState struct {
 	quotaAt time.Time
 	load    []byte
 	loadAt  time.Time
+	tier    string // loadCodeAssist paidTier.id, for telemetry ("" until seen)
+	region  string // fetchUserInfo regionCode, for telemetry ("" until seen)
+	startup *sync.Once
 }
 
 // Ready is closed once the bootstrap's models and quota calls answered.
@@ -128,6 +131,59 @@ func (st *AccountState) noteLoad(r CallResult) {
 	if st.project == "" {
 		st.project = ProjectFromLoadCodeAssist(r.Body)
 	}
+}
+
+// TierRegion returns the telemetry fields the bootstrap observed so far
+// ("" until it did, exactly like the real CLI's first batch). Tier is the
+// loadCodeAssist paidTier.id; region the fetchUserInfo regionCode.
+func (st *AccountState) TierRegion() (tier, region string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.tier, st.region
+}
+
+// noteTier records the tier a loadCodeAssist answer named (first one wins,
+// like the relay's parseTier).
+func (st *AccountState) noteTier(body []byte) {
+	var out struct {
+		PaidTier *struct {
+			ID string `json:"id"`
+		} `json:"paidTier"`
+	}
+	if json.Unmarshal(body, &out) != nil || out.PaidTier == nil || out.PaidTier.ID == "" {
+		return
+	}
+	st.mu.Lock()
+	if st.tier == "" {
+		st.tier = out.PaidTier.ID
+	}
+	st.mu.Unlock()
+}
+
+// noteRegion records the region a fetchUserInfo answer named (first wins).
+func (st *AccountState) noteRegion(body []byte) {
+	var out struct {
+		RegionCode string `json:"regionCode"`
+	}
+	if json.Unmarshal(body, &out) != nil || out.RegionCode == "" {
+		return
+	}
+	st.mu.Lock()
+	if st.region == "" {
+		st.region = out.RegionCode
+	}
+	st.mu.Unlock()
+}
+
+// StartupOnce returns the once-per-process start-up batch guard of this
+// bootstrap state (created on first use).
+func (st *AccountState) StartupOnce() *sync.Once {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.startup == nil {
+		st.startup = &sync.Once{}
+	}
+	return st.startup
 }
 
 // ProjectFromLoadCodeAssist reads cloudaicompanionProject (a string or an
@@ -268,6 +324,7 @@ func (as *Accounts) bootstrap(ctx context.Context, c Caller, token string, st *A
 	loadCodeAssist := func() CallResult {
 		r := record(Post(ctx, c.HTTP, token, I.PathLoadCodeAssist, []byte(LoadCodeAssistBody)))
 		st.noteLoad(r)
+		st.noteTier(r.Body)
 		return r
 	}
 	fetchConfig := func() CallResult { return record(fetchConfig(ctx, c.HTTP, token)) }
@@ -279,9 +336,15 @@ func (as *Accounts) bootstrap(ctx context.Context, c Caller, token string, st *A
 		Project string `json:"project"`
 	}{st.Project()})
 
+	fetchUserInfo := func() CallResult {
+		r := post(I.PathFetchUserInfo, project)()
+		st.noteRegion(r.Body)
+		return r
+	}
+
 	results := runAll(
 		post(I.PathFetchAdminControls, project),
-		post(I.PathFetchUserInfo, project),
+		fetchUserInfo,
 		post(I.PathFetchAvailableModels, project),
 		post(I.PathRetrieveUserQuotaSummary, project),
 	)
@@ -309,7 +372,7 @@ func (as *Accounts) bootstrap(ctx context.Context, c Caller, token string, st *A
 			return again
 		},
 		post(I.PathListExperiments, project),
-		post(I.PathFetchUserInfo, project),
+		fetchUserInfo,
 	)
 	runAll(loadCodeAssist, fetchConfig, fetchConfig)
 	<-firstAvatar

@@ -263,8 +263,11 @@ type Session struct {
 	ExecutionID     string
 	LastExecutionID string
 	Step            int
-	requests        int
-	lastUsed        time.Time
+	// NewPrompt marks a request answering a fresh user turn rather than a
+	// tool result (false for the tool-call continuations of one execution).
+	NewPrompt bool
+	requests  int
+	lastUsed  time.Time
 	// ACL sends the trajectory's writeTrajectoryAcls once; the trajectory's
 	// other requests wait until it has answered.
 	ACL *sync.Once
@@ -380,7 +383,7 @@ func BuildEnvelope(project string, s *SKU, req *Request, ss *Sessions, sessionKe
 		return nil, Session{}, err
 	}
 	sess, requestIndex := ss.Advance(sessionKey, steps, newPrompt)
-
+	sess.NewPrompt = newPrompt
 	isClaude := strconv.FormatBool(strings.HasPrefix(s.ID, "claude"))
 	labels := ordered{{"cascade_id", sess.AgentID}}
 	if sess.LastExecutionID != "" {

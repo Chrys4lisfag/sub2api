@@ -199,9 +199,13 @@ func (s *AntigravityNativeGatewayService) Forward(
 		slog.Int("builtin_tools_count", len(toolReport.BuiltinTools)),
 		slog.Int("schemas_normalized", toolReport.Normalized))
 
-	// Antigravity only streams; a non-streaming client request is served by
-	// collecting the stream and converting once (same as legacy).
-	resp, envelope, err := s.agent.send(ctx, cli, acct, sku, innerBody, convKey)
+	// Arm the play uploader with THIS account's token + proxy; the
+	// telemetry observation starts inside send, with the ids the envelope
+	// carries. Antigravity only streams; a non-streaming client request is
+	// served by collecting the stream and converting once (same as legacy).
+	s.armNativeTelemetryUploader(ctx, acct, cli, proxyURL)
+	s.nativeTelemetryStartupBatch(acct)
+	resp, envelope, tcall, err := s.agent.send(ctx, cli, acct, sku, innerBody, convKey)
 	if err != nil {
 		var reqErr *nativeRequestError
 		if errors.As(err, &reqErr) {
@@ -246,7 +250,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 			slog.String("model", originalModel),
 			slog.Int("thought_parts_demoted", demoted))
 
-		retryResp, retryEnvelope, retryErr := s.agent.send(ctx, cli, acct, sku, retryBody, convKey)
+		retryResp, retryEnvelope, retryTcall, retryErr := s.agent.send(ctx, cli, acct, sku, retryBody, convKey)
 		if retryErr != nil {
 			uErr := classifyNativeUpstreamErr(retryErr, "upstream")
 			if uErr.StatusCode == http.StatusUnauthorized {
@@ -255,7 +259,7 @@ func (s *AntigravityNativeGatewayService) Forward(
 			return nil, uErr
 		}
 		_ = resp.Body.Close()
-		resp, envelope = retryResp, retryEnvelope
+		resp, envelope, tcall = retryResp, retryEnvelope, retryTcall
 		defer func() { _ = retryResp.Body.Close() }()
 		c.Header("X-Sub2api-Thinking", "demoted_signature_rejected")
 	}
@@ -272,9 +276,9 @@ func (s *AntigravityNativeGatewayService) Forward(
 
 	var streamRes *antigravityStreamResult
 	if claudeReq.Stream {
-		streamRes, err = claudeStreamingResponseShared(s.settingService, c, resp, startTime, originalModel)
+		streamRes, err = claudeStreamingResponseShared(s.settingService, c, s.telemetryResponse(resp, tcall), startTime, originalModel)
 	} else {
-		streamRes, err = claudeStreamToNonStreamingShared(s.settingService, c, resp, startTime, originalModel)
+		streamRes, err = claudeStreamToNonStreamingShared(s.settingService, c, s.telemetryResponse(resp, tcall), startTime, originalModel)
 	}
 	if err != nil {
 		return nil, err

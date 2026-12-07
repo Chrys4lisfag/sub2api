@@ -2478,3 +2478,97 @@ config of the real CLI, and a matching upload-window record; a wrong value in an
 Out of scope here and NOT captured/verified: the language-server / CodeAssist forwarding path
 (`CodeAssistClient.SendBAICTelemetry`, `handleUpstreamClearcutForwarding`) - a play.googleapis.com-only capture
 cannot prove those channels silent; the capture window showed no such call, but absence is scoped to it.
+
+## Gateway Clearcut telemetry port (2026-12-07)
+
+The relay-proven Clearcut simulation (third_party/agymimic/agent/telemetry, ~3,400 lines ported verbatim from
+omp-agy-direct relay/cmd/agynative/telemetry plus relay/transport/play.go as transport/play.go) now runs inside
+the production gateway's antigravity_native platform. A generation that plays but never logs leaves every
+responseId orphaned server-side; the port closes exactly that hole with the same wire fidelity the relay has.
+
+### What fires
+
+- Start-up analytics batch (code 1065): once per account per process, at bootstrap completion. Tier comes from
+  that account's loadCodeAssist paidTier.id, region from its fetchUserInfo regionCode (both "" until observed,
+  like the real CLI's first batch).
+- Per generation: ttft at the first forwarded content event; the cortex_trajectory_step burst (code 11) with
+  the upstream responseId + usageMetadata extracted from the proxied SSE; the generator snapshot; the hook
+  chain (user_input -> model_output, or model_output -> user_input when a tool call continues the execution);
+  execution metadata at execution end; a 2992 window record per upload, is_final=true on the shutdown flush.
+- ide_version follows identity bumps: telemetry.SetVersion is called after every SetLiveIdentity in
+  fingerprint/identity.go, so a mid-run bump reaches new events.
+
+### Observer placement (one point, both routes)
+
+nativeAgent.send returns a per-request telemetry call (created between envelope build and the upstream POST,
+with the SAME trajectory/cascade/execution/sessionId the envelope carries - reused, never regenerated). Every
+served generation wraps its response body once via telemetryResponse at the v1internal SSE stream: the Gemini
+streaming path (streamGeminiToClient), the Gemini non-stream aggregation (readNativeStream), the Anthropic
+route (claudeStreamingResponseShared / claudeStreamToNonStreamingShared), the signature-retry path, the
+agy_list_tools loop, and TestConnection. One observer covers both client protocols and both stream modes.
+Per-request state never lives on the agent or the service - concurrent generations on different accounts are
+isolated by construction.
+
+### Per-account uploader keying
+
+One Manager per process, one Uploader per account key (the same key bootstrap uses), armed on EVERY generation
+with that account's live access token (so a token refresh mid-conversation re-arms the next play POST) and its
+own HTTP client: the account's proxy - http(s) OR socks5/socks5h, via proxyutil.ConfigureTransportProxy on a
+fresh transport.NewPlay() (h2 play ClientHello), never the cloudcode transport. Direct accounts fall back to
+the shared pinned play client. The scheduler switching accounts per request is therefore safe: the uploader
+keys on the account that actually served.
+
+### Per-account install identity (events AND window receipts)
+
+BaseConfigFor(account key) and Manager.Account(key)->SetInstall give each account its own installation UUID
+and logger id, persisted per account under the cache dir (survives restarts). An empty key keeps the old
+process-wide identity (tests only). A 10-account pool no longer shares one "machine" in either the events or
+the 2992 window receipts.
+
+### Bounded memory
+
+Emitters track lastUsed; idle trajectories (no events for 30 min) are evicted on EmitterFor creation. Uploader
+buffers are capped (drop-oldest with backlog accounting) as in the relay.
+
+### Kill switch
+
+ANTIGRAVITY_NATIVE_TELEMETRY=off (also 0/false/OFF) disables the whole subsystem: no workers, no events, no
+play requests, zero behavior change. Default on. Documented in deploy/.env.example.
+
+### Real vs synthesized
+
+| Field | Real / synthesized |
+|---|---|
+| responseId, sessionId, trajectory/cascade/execution ids | REAL - the exact values the envelope/stream carried |
+| usageMetadata token counts (prompt/candidates/thoughts/cached) | REAL - extracted from the proxied SSE |
+| ttft (time_to_first_token) | REAL - measured at the first forwarded content event |
+| hook/startup event timings | SYNTHESIZED from observed distributions (same as relay) |
+| install id / logger id | SYNTHESIZED but per-account and stable across restarts |
+| log_source 327 (client log lines) | ABSENT - not simulated, same as relay |
+
+### Gateway-specific gaps
+
+- Prebuilt-envelope passthrough requests (isPrebuiltNativeEnvelope) start no telemetry turn: their conversation
+  ids are the client's, not ours.
+- Arming reads the access token before the upstream POST; an in-flight rotation inside RawRequest can leave a
+  stale token on the very next play flush (fails softly into backlog; the following generation re-arms).
+- The tools-discovery roundtrip emits its own step event (correct - it is a real upstream call), so the
+  generation's step must be matched by responseId, not by arrival order.
+
+### Tests
+
+Ported relay suite (golden encode, flush/gzip/window math, 500-retry, sequence monotonic, shutdown is_final,
+queue bounding, no-token-leak, stdin-close/mid-buffer) all green in third_party/agymimic. Gateway tests
+(internal/service/antigravity_native_telemetry_test.go): Gemini step event (responseId/sessionId/tokens ==
+upstream), Claude step event, account switch (per-account bearer on play POSTs), kill switch (zero posts),
+shutdown final window (is_final), never-blocks-generation (hung play endpoint), per-account install identity
+(different keys differ, same key stable across a restart), socks5 egress (dial goes through the proxy). Full
+gate 2026-12-07: go build ./... clean; go vet clean (both modules); go test ./internal/service = 2061 PASS /
+0 FAIL; internal/pkg/antigravity green; third_party/agymimic all packages green.
+
+### Live proof status
+
+NOT executed this session (SUB2API_AGY_LIVE_CREDENTIALS_FILE unset; no generations spent). The relay's
+wire fidelity was live-proven on the user's personal account before the port; the gateway path is verified
+against the fake upstream + capture server above. A gated live run (one Gemini + one Claude non-stream
+generation, personal account only) remains available per the standing cap of 3 relay-path generations.

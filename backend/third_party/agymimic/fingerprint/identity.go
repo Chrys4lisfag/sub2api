@@ -17,6 +17,8 @@ import (
 	"time"
 
 	I "github.com/koval/agymimic/internal"
+
+	"github.com/koval/agymimic/agent/telemetry"
 )
 
 // The built-in identity is internal.DefaultAntigravityVersion /
@@ -86,6 +88,7 @@ func loadIdentity(path string) {
 	}
 	if order, ok := compareVersions(saved.Version, I.LatestAntigravityVersion()); ok && order > 0 {
 		I.SetLiveIdentity(saved.Version, saved.BuildCL)
+		telemetry.SetVersion(saved.Version)
 	}
 }
 
@@ -299,6 +302,10 @@ func (u *identityUpdater) check(ctx context.Context) {
 	}
 	id := savedIdentity{Version: release.Version, BuildCL: cl}
 	I.SetLiveIdentity(id.Version, id.BuildCL)
+	// The telemetry envelope's ide_version must follow the advertised
+	// identity, or a mid-run bump leaves new events naming the old version
+	// while the generation UA already names the new one.
+	telemetry.SetVersion(id.Version)
 	saveIdentity(u.path, id)
 	u.logf("identity: advertising agy %s (cl %s)", id.Version, id.BuildCL)
 }
