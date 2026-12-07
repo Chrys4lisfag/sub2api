@@ -2572,3 +2572,58 @@ NOT executed this session (SUB2API_AGY_LIVE_CREDENTIALS_FILE unset; no generatio
 wire fidelity was live-proven on the user's personal account before the port; the gateway path is verified
 against the fake upstream + capture server above. A gated live run (one Gemini + one Claude non-stream
 generation, personal account only) remains available per the standing cap of 3 relay-path generations.
+
+
+## agy in ACP mode (omp `antigravity-cli` provider) vs `-p` mode (2026-12-07)
+
+Captured with agy 1.5.25 driven by omp 19.2.1 (`PI_AGY_PATH` set; omp's own managed copy is still
+1.5.18). Evidence: `%LOCALAPPDATA%\sub2api-private-smoke\omp-agy\acp\` (`A/A2/B/P.jsonl`, decoded
+telemetry `pb*.txt`, static dumps in `static\`).
+
+- omp spawns `agy acp --agent bridge --gemini-dir … --ide-mcp-port <port> --dangerously-skip-permissions`,
+  ACP `clientInfo {name:"bridge", version:"1"}`, tools through agy's IDE MCP port (server `tools`).
+- What Google sees that differs from plain agy:
+  - User-Agent gains `; host_path=<clientInfo.name>/<version>` (`host_path=bridge/1`) on every API call.
+  - `requestType: "custom_agent"`, `requestId` prefix `custom_agent/`. `trajectory_source` stays CLI.
+  - Telemetry: `surface='acp'` on events, `acp_client_connected` (`client`, `client_version`,
+    `protocol_version`), `acp_session_started`, `CASCADE_MCP_SERVER_INIT` (server `tools`, 15 tools),
+    and the whole system prompt uploaded as `acp_system_prompt`; one run also sent
+    `recordTrajectoryAnalytics` (1.3 MB).
+  - `systemInstruction` is the client's prompt only (agy's own sections are gone); tools are
+    `mcp_ide-tools_<name>` with descriptions replaced by a generic sentence, plus three agy built-ins.
+- With omp's default system prompt the main request is refused with 429 (same prompt-signature
+  block as in direct mode); agy retries five times. A neutral system prompt of the same size passes.
+- Tool calls work. The model issued two calls in one step and the next request carried both
+  results; omp's host code handles one parked call at a time.
+- Static: the `acp_*` events, `SetSurface("acp")` and the `host_path` User-Agent part exist since
+  1.5.18; `agy acp` has `--disable-telemetry` and `--override_user_agent_name` (effect not traced).
+
+## Gateway telemetry port deployed to production (2026-12-07)
+
+- Commits `37aadfc81` (telemetry port) and `2f7a96a31` (test hermeticity: telemetry off by
+  default under TestMain, three tests opt in; no real play POSTs from unit tests) are running on
+  USA since 2026-12-07 19:10 UTC (container healthy, revision label matches, smoke green on all
+  five families via the Gemini route and the Anthropic route; retired ids local-404).
+- Transfer route: GitHub release asset (draft->public, deleted after download) — the Electerm MCP
+  bridge died mid-transfer (all calls timing out; restart of the single Electerm instance fixed
+  it; port/apiKey persist in electerm.db so no config change). trzsz lane is unusable for large
+  files on this link today (SFTP queue jam, 8 MiB stall, then 1 MiB chunks also stalled).
+- Verified in production: two per-account identity dirs with DISTINCT installation ids and logger
+  ids; zero "telemetry: upload failed" lines (the uploader's only failure log path).
+- Verification ceiling (stated honestly): the play POST itself was not directly observed. Account
+  egress (generations AND telemetry) tunnels through the per-account warp CONNECT proxies, so
+  container netstat shows only proxy sockets; a play POST is too short-lived to catch via
+  exec-channel polling. Definitive proof would be a warp proxy CONNECT log for
+  play.googleapis.com or a one-minute mitm capture. The same telemetry package was live-proven
+  end-to-end against the real play endpoint in the relay (uploads 200, responseId/sessionId/
+  token linkage byte-verified), and the gateway wiring is covered by 8 tests incl. the same
+  linkage. Also: upload success is silent by design, and a non-2xx play answer (e.g. the pool
+  accounts' scope gap) would leave no log line — add a capped non-2xx log in a follow-up.
+- Root-identity note: NewManager's process-wide LoadInstall(cacheDir) never persists its file
+  (dir not yet created at that point, WriteFile error dropped); it is only read for account==""
+  (tests). Production events always use the per-account installFor identity, so no cross-account
+  sharing. Known gap: cacheDir is /tmp inside the container — identities rotate on every
+  container recreate; point it at a persisted path in the next release so installation ids stay
+  stable like a real machine's.
+- The `fetchConfig HTTP 403` bootstrap failures for pool accounts (old five-scope sign-in) are
+  unchanged by this deploy.
