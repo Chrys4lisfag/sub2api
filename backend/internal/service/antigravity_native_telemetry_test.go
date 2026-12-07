@@ -223,6 +223,10 @@ func nativeTelemetryTestEnv(t *testing.T, capture *nativePlayCapture) (cacheDir 
 	cacheDir = t.TempDir()
 	nativeTelemetry = telemetry.NewManager(capture.srv.URL+"/log", cacheDir, true, nil)
 	t.Cleanup(func() {
+		// Drain the test manager's uploader workers before restoring the
+		// previous one, so no worker survives into a later test posting
+		// through swapped transports to closed capture servers.
+		nativeTelemetry.Shutdown(500 * time.Millisecond)
 		nativeTelemetry = prevManager
 		nativeTelemetryPlayClient = prevSeam
 		telemetry.SetPlayTransport(http.DefaultTransport)
@@ -390,6 +394,7 @@ func TestNativeTelemetryKillSwitch(t *testing.T) {
 	f.catalogs["tokA"] = nativeCatalogJSON(allNativeFamilies, "")
 	play := newNativePlayCapture(t)
 	telemetry.SetPlayTransport(nativeRedirect{target: play.srv.Listener.Addr().String()})
+	t.Cleanup(func() { telemetry.SetPlayTransport(http.DefaultTransport) })
 	svc := NewAntigravityNativeGatewayService(nil, nil, nil, nil, nil, nil)
 	if nativeTelemetry != nil && nativeTelemetry.Off() {
 		// Singleton disabled: the generation path must still work.
@@ -407,6 +412,7 @@ func TestNativeTelemetryShutdownFlushesFinalWindow(t *testing.T) {
 	// The fresh manager's un-armed uploaders use the SHARED play client;
 	// point it at this capture (the env helper of an earlier test may have
 	// left it at a closed server).
+	t.Setenv(telemetry.EnabledEnv, "") // opt back in (TestMain defaults off)
 	telemetry.SetPlayTransport(nativeRedirect{target: play.srv.Listener.Addr().String()})
 	t.Cleanup(func() { telemetry.SetPlayTransport(http.DefaultTransport) })
 	m := telemetry.NewManager(play.srv.URL+"/log", t.TempDir(), true, func(string, ...any) {})
@@ -452,6 +458,7 @@ func TestNativeTelemetryNeverBlocksGeneration(t *testing.T) {
 		<-block
 	}))
 	t.Cleanup(func() { close(block); hung.Close() })
+	t.Setenv(telemetry.EnabledEnv, "") // opt back in (TestMain defaults off)
 	telemetry.SetPlayTransport(nativeRedirect{target: hung.Listener.Addr().String()})
 	prevSeam := nativeTelemetryPlayClient
 	nativeTelemetryPlayClient = func(*api.Client, string) *http.Client {
@@ -461,6 +468,7 @@ func TestNativeTelemetryNeverBlocksGeneration(t *testing.T) {
 	nativeTelemetryOnce.Do(func() {})
 	nativeTelemetry = telemetry.NewManager(hung.URL+"/log", t.TempDir(), true, nil)
 	t.Cleanup(func() {
+		nativeTelemetry.Shutdown(500 * time.Millisecond)
 		nativeTelemetry = prevManager
 		nativeTelemetryPlayClient = prevSeam
 	})
